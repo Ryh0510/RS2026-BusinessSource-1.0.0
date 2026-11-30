@@ -43,8 +43,8 @@ namespace robot_qt_viewer
         addFile(QStringLiteral("待优化轨迹"), trajectoryPath, QStringLiteral("optimizationTrajectoryPath"), QStringLiteral("轨迹 (*.txt *.csv *.json)"), false);
         addFile(QStringLiteral("结果父目录"), outputPath, QStringLiteral("optimizationOutputPath"), {}, true);
         outputPath->setText(QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)+QStringLiteral("/RS2026/TrajectoryOptimization"));
-        auto* note = new QLabel(QStringLiteral("支持TCP矩阵TXT（含时间）、工艺CSV和单轨迹JSON。TXT不含喷阀标志时，仅将长轴向扫描识别为喷涂；优先导入工艺CSV。\n本对象使用网页示例坐标：铜片正面Y=140 mm，高度Z=375～575 mm，管轴沿Z。"), files);
-        note->setWordWrap(true); form->addRow(note); left->addWidget(files);
+        inputHint = new QLabel(QStringLiteral("支持TCP矩阵TXT（含时间）、工艺CSV和单轨迹JSON。TXT不含喷阀标志时，仅将长轴向扫描识别为喷涂；优先导入工艺CSV。\n本对象使用网页示例坐标：铜片正面Y=140 mm，高度Z=375～575 mm，管轴沿Z。"), files);
+        inputHint->setWordWrap(true); form->addRow(inputHint); left->addWidget(files);
 
         auto* prediction = new QGroupBox(QStringLiteral("涂层分析参数与模型"), inputs);
         auto* pf = new QFormLayout(prediction);
@@ -60,10 +60,10 @@ namespace robot_qt_viewer
         for(auto* check : {shareCoating, useHistory, useBvh, autoFlip}) {
             pf->addRow(check); connect(check, &QCheckBox::toggled, this, &TrajectoryOptimizationPanel::inputsChanged);
         }
-        timeStep = new QDoubleSpinBox(prediction); timeStep->setDecimals(4); timeStep->setRange(.001, .05); timeStep->setValue(.02); timeStep->setSuffix(QStringLiteral(" s"));
+        timeStep = new QDoubleSpinBox(prediction); timeStep->setDecimals(4); timeStep->setRange(.001, .05); timeStep->setValue(.005); timeStep->setSuffix(QStringLiteral(" s"));
         pf->addRow(QStringLiteral("独立计算积分步长"), timeStep);
-        auto* params = new QLabel(QStringLiteral("高斯喷幅和热历史常数与涂层分析共用C++参数定义；参考喷距120 mm，计算使用轨迹实际喷距。专用轨迹框架：喷射+Z，主轴+Y。"), prediction);
-        params->setWordWrap(true); pf->addRow(params);
+        predictionHint = new QLabel(QStringLiteral("高斯喷幅和热历史常数与涂层分析共用C++参数定义；参考喷距120 mm，计算使用轨迹实际喷距。专用轨迹框架：喷射+Z，主轴+Y。"), prediction);
+        predictionHint->setWordWrap(true); pf->addRow(predictionHint);
         connect(shareCoating, &QCheckBox::toggled, this, [this](bool shared) {
             predictionModel->setEnabled(!shared); timeStep->setEnabled(!shared);
         });
@@ -81,7 +81,28 @@ namespace robot_qt_viewer
         object = new QComboBox(optimization); object->setObjectName(QStringLiteral("optimizationObject"));
         object->addItem(QStringLiteral("超迈管面焊接件（平面优化）"), QStringLiteral("chaomai.pipe_plate.plane"));
         object->addItem(QStringLiteral("超迈管面焊接件（全优化）"), QStringLiteral("chaomai.pipe_plate.full"));
-        of->addRow(QStringLiteral("优化模型对象"), object);
+        object->addItem(QStringLiteral("晋华燃烧器变速优化厚度法"), QStringLiteral("jinhua.burner.variable_speed"));
+        of->addRow(QStringLiteral("优化模式"), object);
+        minimumSpeed = new QDoubleSpinBox(optimization); minimumSpeed->setObjectName(QStringLiteral("optimizationMinimumSpeed"));
+        maximumSpeed = new QDoubleSpinBox(optimization); maximumSpeed->setObjectName(QStringLiteral("optimizationMaximumSpeed"));
+        for(auto* spin : {minimumSpeed,maximumSpeed}) {spin->setRange(1,5000);spin->setDecimals(2);spin->setSuffix(QStringLiteral(" mm/s"));}
+        minimumSpeed->setValue(300);maximumSpeed->setValue(700);
+        neighborRatio = new QDoubleSpinBox(optimization);neighborRatio->setObjectName(QStringLiteral("optimizationNeighborSpeedRatio"));neighborRatio->setRange(1.01,5);neighborRatio->setValue(1.5);neighborRatio->setDecimals(2);
+        sprayAxis = new QComboBox(optimization);sprayAxis->setObjectName(QStringLiteral("optimizationSprayAxis"));
+        sprayAxis->addItem(QStringLiteral("TCP Z−"),true);sprayAxis->addItem(QStringLiteral("TCP Z+"),false);
+        feedAxis = new QComboBox(optimization);feedAxis->setObjectName(QStringLiteral("optimizationFeedAxis"));
+        feedAxis->addItem(QStringLiteral("TCP X+"),0);feedAxis->addItem(QStringLiteral("TCP X−"),1);
+        feedAxis->addItem(QStringLiteral("TCP Y+"),2);feedAxis->addItem(QStringLiteral("TCP Y−"),3);
+        of->addRow(QStringLiteral("最小速度"),minimumSpeed);of->addRow(QStringLiteral("最大速度"),maximumSpeed);
+        of->addRow(QStringLiteral("相邻段最大速度比"),neighborRatio);of->addRow(QStringLiteral("独立喷涂方向"),sprayAxis);of->addRow(QStringLiteral("独立送粉方向"),feedAxis);
+        maximumCv = new QDoubleSpinBox(optimization);maximumCv->setObjectName(QStringLiteral("optimizationMaximumCv"));
+        maximumCv->setRange(.1,100);maximumCv->setDecimals(2);maximumCv->setValue(5);maximumCv->setSuffix(QStringLiteral(" %"));
+        of->addRow(QStringLiteral("涂层分析CV严格小于"),maximumCv);
+        maximumSpread = new QDoubleSpinBox(optimization);maximumSpread->setObjectName(QStringLiteral("optimizationMaximumThicknessSpread"));
+        maximumSpread->setRange(0,1000);maximumSpread->setDecimals(3);maximumSpread->setSingleStep(.1);maximumSpread->setValue(2);
+        maximumSpread->setSpecialValueText(QStringLiteral("不限制"));maximumSpread->setSuffix(QStringLiteral(" μm"));
+        maximumSpread->setToolTip(QStringLiteral("完整模型最大厚度减最小厚度的验收上限；0表示不限制峰谷差。始终优化CV和表面局部均匀性。"));
+        of->addRow(QStringLiteral("最大厚度峰谷差"),maximumSpread);
         tolerance = new QDoubleSpinBox(optimization); tolerance->setObjectName(QStringLiteral("optimizationTolerance"));
         tolerance->setDecimals(2); tolerance->setRange(.1, 100); tolerance->setValue(10); tolerance->setSuffix(QStringLiteral(" %"));
         target = new QDoubleSpinBox(optimization); target->setObjectName(QStringLiteral("optimizationTargetThickness"));
@@ -102,6 +123,8 @@ namespace robot_qt_viewer
         connect(cancel, &QPushButton::clicked, this, &TrajectoryOptimizationPanel::cancelRequested);
         connect(openOutput, &QPushButton::clicked, this, &TrajectoryOptimizationPanel::openOutputRequested);
         connect(object, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &TrajectoryOptimizationPanel::inputsChanged);
-        for(auto* spin : {target, tolerance}) connect(spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &TrajectoryOptimizationPanel::inputsChanged);
+        connect(sprayAxis,QOverload<int>::of(&QComboBox::currentIndexChanged),this,&TrajectoryOptimizationPanel::inputsChanged);
+        connect(feedAxis,QOverload<int>::of(&QComboBox::currentIndexChanged),this,&TrajectoryOptimizationPanel::inputsChanged);
+        for(auto* spin : {target, tolerance, minimumSpeed, maximumSpeed, neighborRatio, maximumCv, maximumSpread}) connect(spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &TrajectoryOptimizationPanel::inputsChanged);
     }
 }

@@ -54,6 +54,14 @@ int main()
         require(shortest[1].pose.block<3,3>(0,0).isApprox(shortestExpected), "SLERP did not take shortest path");
         require(resampleExportTrajectory({a,b}, 2.0).size() == 2, "large interval must retain both endpoints");
         const std::vector<TrajectoryPoint> original{a,b};
+        auto skewed = a;
+        skewed.pose(2, 0) = 0.2;
+        const auto fixed = exportRotationPreservingZ(skewed.pose.block<3, 3>(0, 0));
+        require((fixed.transpose() * fixed).isIdentity() && fixed.col(2).isApprox(Eigen::Vector3d::UnitZ()),
+            "Quaternion input must preserve spray normal while fixing a skewed pose.");
+        const auto interpolated = resampleExportTrajectory({skewed, b}, 0.5);
+        require(interpolated[1].pose.block<3, 3>(0, 0).isApprox(expected),
+            "Skewed source biased the interpolated spray orientation.");
         const std::string paq = serializeExportTrajectory(original, false);
         std::istringstream project(paq);
         for(const auto& source : original) {

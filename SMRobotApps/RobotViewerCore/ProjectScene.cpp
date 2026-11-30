@@ -3712,7 +3712,10 @@ void ProjectScene::Impl::applyMountFrameLinkFocusVisibility()
             cameraSystem.mountFrameLinkFocusActive() &&
             robot.documentId == cameraSystem.mountFrameFocusRobotId();
         if(robot.visualBridge && robot.visualBridge->rootNode()) {
-            robot.visualBridge->rootNode()->setVisible(showFullScene || focusedRobot);
+            // A pose-only inspection tool has no corresponding robot configuration.
+            // Never display a stale arm beside the tool's independent TCP pose.
+            robot.visualBridge->rootNode()->setVisible(
+                (showFullScene || focusedRobot) && robot.documentId != sprayInspectionToolRobotId);
         }
 
         if(!robot.visualBridge) {
@@ -6456,6 +6459,8 @@ void ProjectScene::setSprayInspectionMeasurement(const SprayMeasurement& measure
     m_impl->sprayInspection = measurement;
     m_impl->sprayInspectionToolRobotId = previewToolAtTcp && measurement.poseValid && measurement.tcpPoseAvailable
         ? robotId : std::string();
+    // Restore normal arm visibility when a complete joint sample is selected.
+    m_impl->applyMountFrameLinkFocusVisibility();
     // Rebuild from the real runtime mount before applying this transient view pose.
     m_impl->syncProjectToolAttachments();
 }

@@ -7,7 +7,9 @@
 #include "FreeformTrajPlanRenderer.h"
 #include <SlicingTrajPlan/BurTrajPlan.h>
 #include <SlicingTrajPlan/GeneralData.h>
+#if BUILD_UV_TRAJ_PLAN
 #include <UVTrajPlan/TrajPlanPipeline.h>
+#endif
 
 #include <functional>
 #include <SlicingTrajPlan/BladeRegionPlanner.h>
@@ -69,7 +71,12 @@ namespace smrobot::workbench::freeform
             bool transformModel, bool transformTrajectory, QString& errorMessage);
         void refreshSlicingOverlays();
         void showResult(bool success, const QString& message);
+#if BUILD_UV_TRAJ_PLAN
         SprayTrajPlan::TrajectoryParams uvTrajectoryParameters() const;
+#endif
+        void clearUvModel();
+        void clearUvTrajectory();
+        void clearUvConnection();
         void refreshUvTrajectoryOverlay();
         void publishSharedData();
         FreeformTrajPlanWorkflowPanel& m_workflowPanel;
@@ -94,8 +101,10 @@ namespace smrobot::workbench::freeform
         bool m_sectionPlanning = false;
         section_sweep::Result m_sectionResult;
         QString m_modelPath;
+#if BUILD_UV_TRAJ_PLAN
         SprayTrajPlan::TrajectoryParams m_uvParameters;
         SprayTrajPlan::TrajPlanPipeline m_uvPipeline;
+#endif
         QString m_modelObjectId;
         // The original planning algorithms keep the STL's native coordinates
         // (normally millimetres).  The scene can display that same STL in metres.

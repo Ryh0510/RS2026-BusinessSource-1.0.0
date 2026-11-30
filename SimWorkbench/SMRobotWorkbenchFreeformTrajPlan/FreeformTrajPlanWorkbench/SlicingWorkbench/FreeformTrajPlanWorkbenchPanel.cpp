@@ -8,6 +8,7 @@
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFormLayout>
+#include <QFontMetrics>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QLabel>
@@ -21,10 +22,23 @@
 
 namespace
 {
+    class PanelDoubleSpinBox final : public QDoubleSpinBox
+    {
+    public:
+        using QDoubleSpinBox::QDoubleSpinBox;
+        QSize sizeHint() const override
+        {
+            auto size = QDoubleSpinBox::sizeHint();
+            size.setWidth(fontMetrics().horizontalAdvance(QStringLiteral("-000.000000") + suffix()) + 28);
+            return size;
+        }
+        QSize minimumSizeHint() const override { return sizeHint(); }
+    };
+
     QDoubleSpinBox* makeSpinBox(QWidget* parent, double value, double minimum,
         const QString& suffix = QStringLiteral(" mm"))
     {
-        auto* spinBox = new QDoubleSpinBox(parent);
+        auto* spinBox = new PanelDoubleSpinBox(parent);
         spinBox->setRange(minimum, 100000.0);
         spinBox->setDecimals(3);
         spinBox->setValue(value);
@@ -65,7 +79,9 @@ namespace smrobot::workbench::freeform
         m_planningMethod = planningMethod;
         planningMethod->setObjectName(QStringLiteral("freeformPlanningMethod"));
         planningMethod->addItem(QStringLiteral("切片规划"), 0);
+#if BUILD_UV_TRAJ_PLAN
         planningMethod->addItem(QStringLiteral("UV 规划"), 1);
+#endif
         planningMethod->addItem(QStringLiteral("等截面单侧扫描"), 2);
         planningMethod->addItem(QStringLiteral("叶片分区规划"), 3);
         planningMethodLayout->addWidget(planningMethod);
@@ -110,6 +126,7 @@ namespace smrobot::workbench::freeform
             });
         slicingLayout->addWidget(slicingMethodGroup);
         auto* slicingActions = new QGroupBox(QStringLiteral("切片流程"), slicingPage);
+        m_slicingActions = slicingActions;
         auto* slicingActionsLayout = new QVBoxLayout(slicingActions);
         addActionButton(*slicingActionsLayout, slicingActions, QStringLiteral("开始切片"),
             spray_freeform_traj_plan::WorkflowAction::StartSlicing, *this);
@@ -128,6 +145,7 @@ namespace smrobot::workbench::freeform
         auto* uvLayout = new QVBoxLayout(uvPage);
         uvLayout->setContentsMargins(0, 0, 0, 0);
         auto* uvActions = new QGroupBox(QStringLiteral("UV 规划流程"), uvPage);
+        m_uvActions = uvActions;
         auto* uvActionsLayout = new QVBoxLayout(uvActions);
         addActionButton(*uvActionsLayout, uvActions, QStringLiteral("开始 UV 图"),
             spray_freeform_traj_plan::WorkflowAction::StartUvMap, *this);
@@ -154,6 +172,7 @@ namespace smrobot::workbench::freeform
         layout->addWidget(m_workflowStack);
 
         auto* outputGroup = new QGroupBox(QStringLiteral("轨迹数据"), this);
+        m_outputGroup = outputGroup;
         auto* outputLayout = new QVBoxLayout(outputGroup);
         auto* exportButton = new QPushButton(QStringLiteral("导出轨迹"), outputGroup);
         connect(exportButton, &QPushButton::clicked, this, [this]() {
@@ -215,6 +234,7 @@ namespace smrobot::workbench::freeform
         layout->addWidget(outputGroup);
 
         auto* clearGroup = new QGroupBox(QStringLiteral("清除数据"), this);
+        m_clearGroup = clearGroup;
         auto* clearLayout = new QVBoxLayout(clearGroup);
         addActionButton(*clearLayout, clearGroup, QStringLiteral("模型数据"),
             spray_freeform_traj_plan::WorkflowAction::ClearModelData, *this);
@@ -234,6 +254,31 @@ namespace smrobot::workbench::freeform
         layout->addStretch(1);
     }
 
+    void FreeformTrajPlanWorkflowPanel::arrangeWith(FreeformTrajPlanParameterPanel& parameters)
+    {
+        if(m_arranged) return;
+        m_arranged = true;
+        const auto move = [](QWidget* widget, QVBoxLayout* target, int index) {
+            widget->parentWidget()->layout()->removeWidget(widget);
+            target->insertWidget(index, widget);
+        };
+        auto* left = qobject_cast<QVBoxLayout*>(layout());
+        auto* right = qobject_cast<QVBoxLayout*>(parameters.layout());
+        move(m_slicingActions, qobject_cast<QVBoxLayout*>(parameters.m_parameterStack->widget(0)->layout()), 1);
+        move(m_uvActions, qobject_cast<QVBoxLayout*>(parameters.m_parameterStack->widget(1)->layout()), 1);
+        m_workflowStack->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+        parameters.m_parameterStack->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+        move(m_outputGroup, right, right->count());
+        move(m_clearGroup, right, right->count());
+        right->addStretch();
+        move(parameters.m_visibilityGroup, left, left->indexOf(m_status));
+        move(parameters.m_tcpGroup, left, left->indexOf(m_status));
+        auto* outputs = qobject_cast<QVBoxLayout*>(m_outputGroup->layout());
+        auto* poseConversion = outputs->takeAt(1);
+        outputs->insertWidget(0, poseConversion->widget());
+        delete poseConversion;
+    }
+
     void FreeformTrajPlanWorkflowPanel::setModelPath(const QString& path)
     {
         m_modelPath->setText(path);
@@ -249,7 +294,9 @@ namespace smrobot::workbench::freeform
         spray_freeform_traj_plan::PlanningMethod method)
     {
         const QSignalBlocker blocker(m_planningMethod);
-        m_planningMethod->setCurrentIndex(static_cast<int>(method));
+        const int index = m_planningMethod->findData(static_cast<int>(method));
+        if(index < 0) return;
+        m_planningMethod->setCurrentIndex(index);
         m_workflowStack->setCurrentIndex(static_cast<int>(method));
     }
 
@@ -300,6 +347,7 @@ namespace smrobot::workbench::freeform
         slicingLayout->addWidget(slicingGroup);
 
         auto* visibilityGroup = new QGroupBox(QStringLiteral("可视化"), slicingPage);
+        m_visibilityGroup = visibilityGroup;
         auto* visibilityLayout = new QVBoxLayout(visibilityGroup);
         auto* modelVisible = new QCheckBox(QStringLiteral("显示模型"), visibilityGroup);
         auto* slicesVisible = new QCheckBox(QStringLiteral("显示切片"), visibilityGroup);
@@ -317,6 +365,7 @@ namespace smrobot::workbench::freeform
 
 
         auto* tcpGroup = new QGroupBox(QStringLiteral("导出 TCP"), slicingPage);
+        m_tcpGroup = tcpGroup;
         auto* tcpLayout = new QVBoxLayout(tcpGroup);
         m_tcpEnabled = new QCheckBox(QStringLiteral("在导出轨迹中附加 TCP"), tcpGroup);
         tcpLayout->addWidget(m_tcpEnabled);
@@ -522,9 +571,9 @@ namespace smrobot::workbench::freeform
     {
         m_parameterStack->setCurrentIndex(static_cast<int>(method));
         const bool section=method==spray_freeform_traj_plan::PlanningMethod::SectionSweep;
-        if(auto* slices=findChild<QCheckBox*>(QStringLiteral("freeformSlicesVisible")))
+        if(auto* slices=m_visibilityGroup->findChild<QCheckBox*>(QStringLiteral("freeformSlicesVisible")))
             slices->setText(section?QStringLiteral("显示截面"):QStringLiteral("显示切片"));
-        if(auto* reference=findChild<QCheckBox*>(QStringLiteral("freeformReferenceLinesVisible")))
+        if(auto* reference=m_visibilityGroup->findChild<QCheckBox*>(QStringLiteral("freeformReferenceLinesVisible")))
             reference->setVisible(!section);
     }
 }

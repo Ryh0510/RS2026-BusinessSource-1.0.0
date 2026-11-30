@@ -2237,6 +2237,19 @@ namespace
         std::cout<<"Playback viewport initially exposed="<<(viewport.windowHandle() && viewport.windowHandle()->isExposed())<<'\n';
         require(viewport.isVisible() && viewport.windowHandle() && viewport.windowHandle()->isExposed(),
             "Actual playback viewport is exposed before frame-handshake checks");
+        const bool approximateSource=qEnvironmentVariableIntValue("SPRAY_CONTINUITY_APPROXIMATE_SOURCE")==1;
+        if(approximateSource) {
+            const auto fk=viewport.robotForwardKinematics(QString::fromStdString(robot.id),plan.jointNames,true);
+            require(bool(fk),"GUI source-cache fixture resolves selected TCP");
+            plan.cartesianControlPoints.points.clear();
+            for(const auto& joint:plan.trajectory.points) {
+                robottrajectory::TimedCartesianPoint point;point.time=joint.time;
+                point.tcpPose=fk(abb?ProjectTrajectoryInverseKinematics::irb4600RobotSystemJointValues(joint.q):joint.q);
+                plan.cartesianControlPoints.points.push_back(point);
+            }
+            // An ordinary IK cache can retain a sub-micron Cartesian residual.
+            plan.cartesianControlPoints.points.front().tcpPose.translation().x()+=2e-7;
+        }
         require(MotionPlanningProjectStore::upsertPlan(document, plan, &error), "Optimized playback plan stores");
         simulation_project::ProjectSession session;
         session.setDocument(document, projectPath, false, false);
@@ -2280,12 +2293,18 @@ namespace
             require(selector && selector->currentData().toString()==QString::fromStdString(plan.id),"Continuity page shares the selected document trajectory");
             auto* constraint=continuityPage->findChild<QComboBox*>(QStringLiteral("sprayContinuityConstraint"));
             auto* adjustment=continuityPage->findChild<QDoubleSpinBox*>(QStringLiteral("sprayContinuityAdjustment"));
-            require(constraint && constraint->count()==3 && constraint->currentIndex()==1,
-                "Surface pivot with original standoff is the explicit default");
+            require(constraint && constraint->count()==4 && constraint->currentIndex()==3,
+                "Fixed offset contour is the explicit UI default");
+            auto* contourOffset=continuityPage->findChild<QDoubleSpinBox*>(QStringLiteral("sprayContinuityOffset"));
+            auto* contourTolerance=continuityPage->findChild<QDoubleSpinBox*>(QStringLiteral("sprayContinuityContourTolerance"));
+            require(contourOffset && contourTolerance && contourOffset->isEnabled() && contourTolerance->isEnabled() &&
+                widget.sprayContinuitySettings().contourOffsetMm==-100. && widget.sprayContinuitySettings().contourToleranceMm==1.,
+                "Signed offset and continuous contour tolerance reach settings");
             if(constraint && adjustment) {
                 constraint->setCurrentIndex(0);
                 require(widget.sprayContinuitySettings().poseConstraint==0 && !adjustment->isEnabled(),
                     "Fixed TCP mode disables translation budget without changing geometry in the widget");
+                require(contourOffset && !contourOffset->isEnabled() && !contourTolerance->isEnabled(),"Legacy constraints do not silently use contour parameters");
                 constraint->setCurrentIndex(2);
                 require(widget.sprayContinuitySettings().poseConstraint==2 && adjustment->isEnabled(),
                     "Legacy adjustable-standoff mode requires explicit selection");
@@ -2296,11 +2315,19 @@ namespace
                 std::abs(settings.validationStepDegrees-.057296)<1e-6 && settings.maximumOutputPoints==30000. && !settings.enforceJointLimits,"Continuity page exposes expected tolerances");
             application.processEvents();
             const auto screenshot=qEnvironmentVariable("SPRAY_CONTINUITY_SCREENSHOT");
-            if(!screenshot.isEmpty())require(widget.grab().save(screenshot),"Continuity page screenshot saves");
+            if(!screenshot.isEmpty()) {
+                constraint->setCurrentIndex(3);application.processEvents();
+                require(widget.grab().save(screenshot),"Continuity page screenshot saves");
+                constraint->setCurrentIndex(1);
+            }
         }
         hub.subscribe(RobotQtViewerEventKind::ViewportPreviewChanged, &controller,
             [&](const auto& event) { controller.handleEvent(event); });
         if(qEnvironmentVariableIntValue("SPRAY_CONTINUITY_RUN_UI")==1) {
+            auto* constraint=continuityPage->findChild<QComboBox*>(QStringLiteral("sprayContinuityConstraint"));
+            require(constraint!=nullptr,"Continuity compute constraint selector exists");
+            if(!constraint)return;
+            constraint->setCurrentIndex(3);
             const auto sourceId=plan.id;const auto sourcePoints=plan.trajectory.points;
             QTimer configure;configure.setInterval(50);
             QObject::connect(&configure,&QTimer::timeout,&widget,[&] {
@@ -2326,7 +2353,14 @@ namespace
                 }
                 const auto metadata=nlohmann::json::parse(value.optimizationMetadata,nullptr,false);
                 if(value.id!=sourceId && metadata.is_object() && metadata.contains("spray_axis_continuity") &&
-                    metadata["spray_axis_continuity"].value("success",false)) {plan=value;computed=true;}
+                    metadata["spray_axis_continuity"].value("success",false)) {
+                    require(metadata["spray_axis_continuity"].value("pose_constraint",std::string())=="fixed_offset_contour" &&
+                        metadata["spray_axis_continuity"].value("contour_signed_offset_m",0.)==-.1,
+                        "GUI compute forwards the selected signed-offset contour constraint to the domain service");
+                    if(approximateSource)require(metadata["spray_axis_continuity"].value("source_ik_precision_refined",false),
+                        "GUI compute refines ordinary-precision source cache before strict continuous validation");
+                    plan=value;computed=true;
+                }
             }
             require(preserved,"GUI compute preserves source trajectory in the document");
             require(computed,"GUI compute commits a new continuously certified trajectory");

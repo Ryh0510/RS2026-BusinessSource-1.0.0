@@ -212,6 +212,23 @@ void verifyToolRolesAndTcp()
     require(coordinateTransform(frameDoc.objects[1].transform).matrix().isApprox(
         (matrix*coordinateTransform(originalPart)).matrix(),1e-10), "Live workpiece must follow applied frame");
     expectHidden();
+    auto staged = frameDoc;
+    const std::string workpieceId = "part";
+    staged.objects[1].transform.z += 0.07;
+    Eigen::Isometry3d delta = Eigen::Isometry3d::Identity();
+    const auto priorPlacement = coordinateTransform(staged.objects[1].transform);
+    require(stageFreeformWorkpiece(staged, workpieceId, true, delta) &&
+        coordinateTransform(staged.objects[1].transform).matrix().isApprox(matrix.matrix(), 1e-10),
+        "The active freeform workpiece must stage at USER");
+    require((delta * priorPlacement).matrix().isApprox(matrix.matrix(), 1e-10) &&
+        !stageFreeformWorkpiece(staged, workpieceId, true, delta), "Freeform stage must be idempotent");
+    require(scene.applyUserCoordinateFrameDocument(staged), "Staged freeform pose must apply to the live scene");
+    require(stageFreeformWorkpiece(staged, workpieceId, false, delta) &&
+        coordinateTransform(staged.objects[1].transform).matrix().isApprox(priorPlacement.matrix(), 1e-10),
+        "Returning to Freeform must restore its model pose");
+    require(!stageFreeformWorkpiece(staged, "gun", true, delta) &&
+        scene.applyUserCoordinateFrameDocument(staged), "Freeform staging must leave the mounted gun alone");
+    expectHidden();
     PlanningDataSnapshot pathSnapshot;
     pathSnapshot.modelObjectId="part"; pathSnapshot.modelPath="part.stl";
     spraytrajectory::SpraySegment segment; segment.points.emplace_back();

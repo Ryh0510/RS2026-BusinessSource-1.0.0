@@ -31,8 +31,12 @@ target_include_directories(${TARGET_NAME}
 target_link_libraries(${TARGET_NAME}
     PUBLIC
         SMRobotSpray::SprayFreeformTrajPlan
-        UVTrajPlan::TrajModule
 )
+
+if(BUILD_UV_TRAJ_PLAN)
+    target_link_libraries(${TARGET_NAME} PUBLIC UVTrajPlan::TrajModule)
+endif()
+target_compile_definitions(${TARGET_NAME} PUBLIC BUILD_UV_TRAJ_PLAN=$<BOOL:${BUILD_UV_TRAJ_PLAN}>)
 
 set_target_properties(${TARGET_NAME} PROPERTIES
     FOLDER SMRobotWorkbenchFreeformTrajPlan

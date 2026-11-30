@@ -2,7 +2,9 @@
 #include "TrajectoryExportSampling.h"
 #include "SectionSweepWorkbench/SectionSweepAdapters.h"
 #include "RegionalWorkbench/RegionalParameterPanel.h"
+#if BUILD_UV_TRAJ_PLAN
 #include <UVTrajPlan/TrajectoryExporter.h>
+#endif
 #include "FreeformTrajPlanWorkbenchPanel.h"
 #include "RobotQtViewerEvents.h"
 #include "RobotQtViewerDocumentContext.h"
@@ -427,9 +429,17 @@ namespace smrobot::workbench::freeform
         m_generalData.trajData_.generationParams_.lowerTransitionSprayDistance = settings.value("freeform/lowerTransitionSprayDistance", 1.0).toDouble();
         const int normal = settings.value("freeform/normalAxis", 4).toInt();
         const int forward = settings.value("freeform/forwardAxis", 0).toInt();
+        const int normalDirectionMode = settings.value("freeform/normalDirectionMode", 0).toInt();
+        const int forwardDirectionMode = settings.value("freeform/forwardDirectionMode", 0).toInt();
+        const int boundaryNormalDirectionSign = settings.value("freeform/boundaryNormalDirectionSign", 1).toInt();
         if(ModelTrajPlan::validTrajectoryAxes(normal, forward)) {
             m_generalData.trajData_.generationParams_.normalAxis = normal;
             m_generalData.trajData_.generationParams_.forwardAxis = forward;
+            m_generalData.trajData_.generationParams_.normalDirectionMode = std::clamp(normalDirectionMode, 0, 2);
+            m_generalData.trajData_.generationParams_.forwardDirectionMode =
+                std::clamp(forwardDirectionMode, 0, 2);
+            m_generalData.trajData_.generationParams_.boundaryNormalDirectionSign =
+                boundaryNormalDirectionSign < 0 ? -1 : 1;
         }
         auto* regionalPanel = parameterPanel.regionalPanel();
         connect(regionalPanel, &RegionalParameterPanel::actionRequested, this, &FreeformTrajPlanWorkbenchController::regionalAction);
@@ -484,7 +494,7 @@ namespace smrobot::workbench::freeform
             m_plan.clear(m_generalData);
             m_modelObjectId.clear();
             m_modelPath.clear();
-            m_uvPipeline.clearModel();
+            clearUvModel();
             m_uvPlanning=false;m_sectionPlanning=false;m_sectionResult={};
             if(m_dataSource != nullptr) {
                 m_dataSource->clear();
@@ -509,6 +519,12 @@ namespace smrobot::workbench::freeform
     {
         if(m_regionalBusy) { m_workflowPanel.setPlanningMethod(spray_freeform_traj_plan::PlanningMethod::Regional);showResult(false,QStringLiteral("请等待分区计算或先取消。"));return; }
         m_regionalPlanning = method == spray_freeform_traj_plan::PlanningMethod::Regional;
+#if !BUILD_UV_TRAJ_PLAN
+        if(method == spray_freeform_traj_plan::PlanningMethod::Uv) {
+            showResult(false, QStringLiteral("当前构建未启用 UV 规划。"));
+            return;
+        }
+#endif
         m_uvPlanning = method == spray_freeform_traj_plan::PlanningMethod::Uv;
         m_sectionPlanning = method == spray_freeform_traj_plan::PlanningMethod::SectionSweep;
         m_workflowPanel.setPlanningMethod(method);
@@ -779,6 +795,7 @@ namespace smrobot::workbench::freeform
                     for(auto& point:worldResult.points) point.pose=frame*point.pose;
                     exportPoints=sectionExportPoints(worldResult,interpolationInterval);
                 }
+#if BUILD_UV_TRAJ_PLAN
                 if(m_uvPlanning) {
                     exportPoints.clear();
                     const auto& mesh = m_uvPipeline.getOptCutsResult();
@@ -799,7 +816,9 @@ namespace smrobot::workbench::freeform
                         point.trajectory_index = static_cast<int>(source.segmentIndex);
                         exportPoints.push_back(point);
                     }
-                } else if(!m_sectionPlanning && !m_regionalPlanning) {
+                } else
+#endif
+                if(!m_sectionPlanning && !m_regionalPlanning) {
                     // Same time calculation as the existing slicing PAQ exporter (mm and mm/s).
                     double elapsed = 0.0;
                     for(std::size_t i = 0; i < exportPoints.size(); ++i) {
@@ -883,9 +902,11 @@ namespace smrobot::workbench::freeform
             return; // Written above using the prepared timestamps.
         case FreeformTrajPlanExportFormat::Paq:
             {
-                const bool success = m_uvPlanning
-                    ? m_uvPipeline.exportPaq(path.toStdString(), uvTrajectoryParameters())
-                    : m_plan.exportTrajectoryToFile(m_generalData, path.toStdString());
+                const bool success =
+#if BUILD_UV_TRAJ_PLAN
+                    m_uvPlanning ? m_uvPipeline.exportPaq(path.toStdString(), uvTrajectoryParameters()) :
+#endif
+                    m_plan.exportTrajectoryToFile(m_generalData, path.toStdString());
                 showResult(success, success
                     ? QStringLiteral("PAQ 轨迹导出成功：%1").arg(path)
                     : QStringLiteral("PAQ 轨迹导出失败。"));
@@ -914,6 +935,7 @@ namespace smrobot::workbench::freeform
         double maximumJerkMmPerSecondCubed, double overtravelLength,
         double arcSpeedLossPercent, bool showUvSplitView)
     {
+#if BUILD_UV_TRAJ_PLAN
         m_uvParameters.target_spacing = targetSpacingMm;
         m_uvParameters.trajectory_speed = trajectorySpeedMmPerSecond;
         m_uvParameters.spray_distance = sprayDistanceMm;
@@ -923,6 +945,17 @@ namespace smrobot::workbench::freeform
         m_uvParameters.arc_lock_guard_d = overtravelLength;
         m_uvParameters.arc_speed_loss_pct = arcSpeedLossPercent;
         Q_UNUSED(showUvSplitView);
+#else
+        Q_UNUSED(targetSpacingMm);
+        Q_UNUSED(trajectorySpeedMmPerSecond);
+        Q_UNUSED(sprayDistanceMm);
+        Q_UNUSED(maximumSeamSprayDistanceMm);
+        Q_UNUSED(maximumAccelerationMmPerSecondSquared);
+        Q_UNUSED(maximumJerkMmPerSecondCubed);
+        Q_UNUSED(overtravelLength);
+        Q_UNUSED(arcSpeedLossPercent);
+        Q_UNUSED(showUvSplitView);
+#endif
     }
 
     void FreeformTrajPlanWorkbenchController::setTcpSettings(
@@ -1058,6 +1091,7 @@ namespace smrobot::workbench::freeform
             break;
         case spray_freeform_traj_plan::WorkflowAction::ExportTrajectory:
             success = false; message = QStringLiteral("请选择导出文件位置。"); break;
+#if BUILD_UV_TRAJ_PLAN
         case spray_freeform_traj_plan::WorkflowAction::StartUvMap:
             success = !m_modelPath.isEmpty() && m_uvPipeline.startUvMap(m_modelPath.toStdString(), uvTrajectoryParameters());
             message = success ? QStringLiteral("UV 展开已完成。") : QStringLiteral("UV 展开失败：请确认模型与 OptCuts 运行环境。 ");
@@ -1072,6 +1106,14 @@ namespace smrobot::workbench::freeform
             if(success) refreshUvTrajectoryOverlay();
             message = success ? QStringLiteral("UV 轨迹优化已完成。") : QStringLiteral("UV 轨迹优化失败：请先生成 UV 轨迹。 ");
             break;
+#else
+        case spray_freeform_traj_plan::WorkflowAction::StartUvMap:
+        case spray_freeform_traj_plan::WorkflowAction::GenerateUvTrajectory:
+        case spray_freeform_traj_plan::WorkflowAction::OptimizeUv:
+            success = false;
+            message = QStringLiteral("当前构建未启用 UV 规划。");
+            break;
+#endif
         case spray_freeform_traj_plan::WorkflowAction::AdjustSlicing:
             showSlicingAdjustDialog(); return;
         case spray_freeform_traj_plan::WorkflowAction::TransformTrajectory:
@@ -1079,27 +1121,28 @@ namespace smrobot::workbench::freeform
         case spray_freeform_traj_plan::WorkflowAction::ConfigureTrajectoryFrame:
             showTrajectoryFrameDialog(); return;
         case spray_freeform_traj_plan::WorkflowAction::ClearModelData:
-            m_plan.clear(m_generalData); m_uvPipeline.clearModel(); m_modelPath.clear();m_sectionResult={};
+            m_plan.clear(m_generalData); clearUvModel(); m_modelPath.clear();m_sectionResult={};
             message = QStringLiteral("模型数据已清除。"); break;
         case spray_freeform_traj_plan::WorkflowAction::ClearTrajectoryData:
             m_generalData.trajData_.trajectoryPoints_.clear();
             m_generalData.trajData_.connectionData_ = {};
             m_generalData.processingState_.isTrajectoryGenerated = false;
-            m_uvPipeline.clearTrajectory();m_sectionResult={};
+            clearUvTrajectory();m_sectionResult={};
             message = QStringLiteral("轨迹数据已清除。"); break;
         case spray_freeform_traj_plan::WorkflowAction::ClearConnectionData:
-            m_generalData.trajData_.connectionData_ = {}; m_uvPipeline.clearConnection();
+            m_generalData.trajData_.connectionData_ = {}; clearUvConnection();
             if(m_sectionPlanning) {
                 m_connectionsVisible=false;
-                if(auto* check=m_parameterPanel.findChild<QCheckBox*>(QStringLiteral("freeformConnectionsVisible")))
-                    check->setChecked(false);
+                auto* check = m_parameterPanel.findChild<QCheckBox*>(QStringLiteral("freeformConnectionsVisible"));
+                if(!check) check = m_workflowPanel.findChild<QCheckBox*>(QStringLiteral("freeformConnectionsVisible"));
+                if(check) check->setChecked(false);
             }
             message = m_sectionPlanning ? QStringLiteral("空移连线已隐藏；完整轨迹中的空移指令保留。") : QStringLiteral("轨迹连线已清除。"); break;
         case spray_freeform_traj_plan::WorkflowAction::ClearOtherData:
             m_plan.clearCuttingPlanes(m_generalData);m_sectionResult.section.clear(); message = QStringLiteral("切片数据已清除。"); break;
         case spray_freeform_traj_plan::WorkflowAction::ClearAllData:
             m_plan.clear(m_generalData);
-            m_uvPipeline.clearModel();m_sectionResult={};
+            clearUvModel();m_sectionResult={};
             m_modelPath.clear();
             message = QStringLiteral("全部规划数据已清除。");
             break;
@@ -1174,13 +1217,36 @@ namespace smrobot::workbench::freeform
         auto* form = new QFormLayout();
         auto* normal = new QComboBox(dialog);
         auto* forward = new QComboBox(dialog);
+        auto* normalDirectionMode = new QComboBox(dialog);
+        auto* forwardDirectionMode = new QComboBox(dialog);
+        normalDirectionMode->setObjectName(QStringLiteral("normalDirectionMode"));
+        forwardDirectionMode->setObjectName(QStringLiteral("forwardDirectionMode"));
         const QStringList axes = { "X+", "X-", "Y+", "Y-", "Z+", "Z-" };
         normal->addItems(axes); forward->addItems(axes);
+        normalDirectionMode->addItem(QStringLiteral("控制点表面法向"));
+        normalDirectionMode->addItem(QStringLiteral("固定法向：投影到水平面"));
+        normalDirectionMode->addItem(QStringLiteral("平均法向"));
+        forwardDirectionMode->addItem(QStringLiteral("逐段方向"));
+        forwardDirectionMode->addItem(QStringLiteral("整条轨迹平均方向"));
+        forwardDirectionMode->addItem(QStringLiteral("垂直于下边界"));
+        auto* boundaryNormalDirectionSign = new QComboBox(dialog);
+        boundaryNormalDirectionSign->setObjectName(QStringLiteral("boundaryNormalDirectionSign"));
+        boundaryNormalDirectionSign->addItem(QStringLiteral("正：指向上边界"), 1);
+        boundaryNormalDirectionSign->addItem(QStringLiteral("负：指向下边界"), -1);
         const auto previous = m_generalData.trajData_.generationParams_;
         normal->setCurrentIndex(previous.normalAxis);
         forward->setCurrentIndex(previous.forwardAxis);
+        normalDirectionMode->setCurrentIndex(std::clamp(previous.normalDirectionMode, 0, 2));
+        forwardDirectionMode->setCurrentIndex(std::clamp(previous.forwardDirectionMode, 0, 2));
+        boundaryNormalDirectionSign->setCurrentIndex(previous.boundaryNormalDirectionSign < 0 ? 1 : 0);
         form->addRow(QStringLiteral("喷涂法向轴"), normal);
+        form->addRow(QStringLiteral("法向计算方式"), normalDirectionMode);
         form->addRow(QStringLiteral("前进参考轴（回程不翻转）"), forward);
+        form->addRow(QStringLiteral("前进方向平滑方式"), forwardDirectionMode);
+        form->addRow(QStringLiteral("下边界垂直方向"), boundaryNormalDirectionSign);
+        boundaryNormalDirectionSign->setEnabled(forwardDirectionMode->currentIndex() == 2);
+        connect(forwardDirectionMode, qOverload<int>(&QComboBox::currentIndexChanged), dialog,
+            [boundaryNormalDirectionSign](int index) { boundaryNormalDirectionSign->setEnabled(index == 2); });
         auto* upperTransitionPose = new QComboBox(dialog);
         upperTransitionPose->setObjectName(QStringLiteral("upperTransitionPose"));
         auto* lowerTransitionPose = new QComboBox(dialog);
@@ -1296,11 +1362,15 @@ namespace smrobot::workbench::freeform
         connect(forward, qOverload<int>(&QComboBox::currentIndexChanged), dialog, updatePreview);
         connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
         connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-        connect(dialog, &QDialog::finished, this, [this, dialog, normal, forward, upperTransitionPose, lowerTransitionPose, upperTransitionOffset, lowerTransitionOffset, upperNormal, lowerNormal, updatePreview](int result) {
+        connect(dialog, &QDialog::finished, this, [this, dialog, normal, forward, normalDirectionMode, forwardDirectionMode, boundaryNormalDirectionSign, upperTransitionPose, lowerTransitionPose, upperTransitionOffset, lowerTransitionOffset, upperNormal, lowerNormal, updatePreview](int result) {
         dialog->setObjectName(QString());
         clearOverlay(m_context.visualizationViewport(), QStringLiteral("frameConfiguration"));
         if(result != QDialog::Accepted) return;
         auto& trajectory = m_generalData.trajData_;
+        const int boundarySign = boundaryNormalDirectionSign->currentData().toInt();
+        const bool directionChanged = trajectory.generationParams_.normalDirectionMode != normalDirectionMode->currentIndex()
+            || trajectory.generationParams_.forwardDirectionMode != forwardDirectionMode->currentIndex()
+            || trajectory.generationParams_.boundaryNormalDirectionSign != boundarySign;
         const Eigen::Matrix3d currentMapping = ModelTrajPlan::trajectoryFrameMapping(
             trajectory.generationParams_.normalAxis, trajectory.generationParams_.forwardAxis);
         const Eigen::Matrix3d delta = currentMapping.transpose() * ModelTrajPlan::trajectoryFrameMapping(normal->currentIndex(), forward->currentIndex());
@@ -1333,6 +1403,9 @@ namespace smrobot::workbench::freeform
         trajectory.generationParams_.lowerTransitionSprayDistance = lowerNormal.distance->value();
         trajectory.generationParams_.normalAxis = normal->currentIndex();
         trajectory.generationParams_.forwardAxis = forward->currentIndex();
+        trajectory.generationParams_.normalDirectionMode = normalDirectionMode->currentIndex();
+        trajectory.generationParams_.forwardDirectionMode = forwardDirectionMode->currentIndex();
+        trajectory.generationParams_.boundaryNormalDirectionSign = boundarySign;
         QSettings settings;
         settings.setValue("freeform/upperTransitionSmoothPose", trajectory.generationParams_.upperTransitionSmoothPose);
         settings.setValue("freeform/upperTransitionOppositeOffset", trajectory.generationParams_.upperTransitionOppositeOffset);
@@ -1346,13 +1419,16 @@ namespace smrobot::workbench::freeform
         settings.setValue("freeform/lowerTransitionSprayDistance", trajectory.generationParams_.lowerTransitionSprayDistance);
         settings.setValue("freeform/normalAxis", normal->currentIndex());
         settings.setValue("freeform/forwardAxis", forward->currentIndex());
+        settings.setValue("freeform/normalDirectionMode", normalDirectionMode->currentIndex());
+        settings.setValue("freeform/forwardDirectionMode", forwardDirectionMode->currentIndex());
+        settings.setValue("freeform/boundaryNormalDirectionSign", boundarySign);
         setVisualizationVisibility(m_modelVisible, m_slicesVisible, m_trajectoriesVisible, m_connectionsVisible, m_referenceLinesVisible);
         if(!trajectory.trajectoryPoints_.empty() && m_previewUpdated) m_previewUpdated(m_renderer.makePreview(trajectory.trajectoryPoints_));
         if(trajectory.trajectoryPoints_.empty()) updatePreview();
-        m_uvPipeline.clearModel();
+        clearUvModel();
         publishSharedData();
-        showResult(true, transitionPoseChanged
-            ? QStringLiteral("配置已保存，已有轨迹姿态已更新；请重新生成轨迹以应用过渡点姿态、偏移方向及喷涂距离。")
+        showResult(true, transitionPoseChanged || directionChanged
+            ? QStringLiteral("配置已保存。请重新生成轨迹以应用法向、前进方向及过渡点设置。")
             : QStringLiteral("姿态配置已保存，已有轨迹姿态已更新。"));
         });
         updatePreview();
@@ -2187,6 +2263,7 @@ namespace smrobot::workbench::freeform
             }
         } else if(m_sectionPlanning) {
             publishSectionTrajectory(m_sectionResult,snapshot);
+#if BUILD_UV_TRAJ_PLAN
         } else if(m_uvPlanning) {
             const auto& mesh=m_uvPipeline.getOptCutsResult();
             const auto points=SprayTrajPlan::TrajectoryExporter::prepareExportTrajectory(mesh.mesh_vertices,mesh.mesh_faces,m_uvPipeline.getTrajectory(),m_uvParameters.trajectory_speed,m_uvParameters.spray_distance,m_uvParameters.arc_speed_loss_pct);
@@ -2205,6 +2282,7 @@ namespace smrobot::workbench::freeform
                 point.pointType=source.sprayEnabled?spraytrajectory::SprayPathPointType::Regular:spraytrajectory::SprayPathPointType::AirMove;
                 snapshot.trajectory.segments.back().points.push_back(std::move(point));
             }
+#endif
         } else {
             const auto& data=m_generalData.trajData_;
             const auto& points=data.connectionData_.isConnected_ && !data.connectionData_.connectedTrajectory_.empty()
@@ -2234,18 +2312,43 @@ namespace smrobot::workbench::freeform
     }
 
 
+    void FreeformTrajPlanWorkbenchController::clearUvModel()
+    {
+#if BUILD_UV_TRAJ_PLAN
+        m_uvPipeline.clearModel();
+#endif
+    }
+
+    void FreeformTrajPlanWorkbenchController::clearUvTrajectory()
+    {
+#if BUILD_UV_TRAJ_PLAN
+        m_uvPipeline.clearTrajectory();
+#endif
+    }
+
+    void FreeformTrajPlanWorkbenchController::clearUvConnection()
+    {
+#if BUILD_UV_TRAJ_PLAN
+        m_uvPipeline.clearConnection();
+#endif
+    }
+
+#if BUILD_UV_TRAJ_PLAN
     SprayTrajPlan::TrajectoryParams FreeformTrajPlanWorkbenchController::uvTrajectoryParameters() const
     {
         return m_uvParameters;
     }
+#endif
 
     void FreeformTrajPlanWorkbenchController::refreshUvTrajectoryOverlay()
     {
         clearOverlay(m_context.visualizationViewport(), QStringLiteral("uvTrajectory"));
+#if BUILD_UV_TRAJ_PLAN
         if(!m_trajectoriesVisible) {
             return;
         }
         submitLineOverlay(m_context.visualizationViewport(), QStringLiteral("uvTrajectory"),
             m_renderer.makeUvTrajectoryPreview(m_uvPipeline.getTrajectory()), m_algorithmToSceneScale);
+#endif
     }
 }

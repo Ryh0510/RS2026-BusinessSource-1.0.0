@@ -46,6 +46,7 @@ namespace robot_qt_viewer
                     *composition.documentContext,
                     *composition.runService,
                     panel);
+                controller->setFreeformPlanProvider(composition.freeformPlanProvider);
                 panel->setWidget(widget);
 
                 auto* detailsDock = new QDockWidget(composition.detailsTitle, composition.mainWindow);

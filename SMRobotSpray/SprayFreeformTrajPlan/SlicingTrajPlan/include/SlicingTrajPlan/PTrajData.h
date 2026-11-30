@@ -32,6 +32,11 @@ namespace ModelTrajPlan
     struct TrajectoryGenerationParams {
         int normalAxis = 4;
         int forwardAxis = 0;
+        // Surface normal, horizontal projection, or mean tilt limit.
+        int normalDirectionMode = 0;
+        // Segment tangent, mean path direction, or lower boundary plane normal.
+        int forwardDirectionMode = 0;
+        int boundaryNormalDirectionSign = 1;
         bool previewFirstPoint = false;
         bool upperTransitionSmoothPose = false;
         bool lowerTransitionSmoothPose = false;

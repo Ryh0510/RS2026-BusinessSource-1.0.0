@@ -53,11 +53,15 @@ target_link_libraries(${TARGET_NAME}
     PUBLIC
         SMRobotSpray::SprayFreeformTrajPlan
         SMRobotSpray::SprayTrajectoryCore
-        UVTrajPlan::TrajModule
         SMRobotWorkbenchFreeformTrajPlan::FreeformTrajPlanRender
         SMRobotWorkbenchCommon::RobotQtModulesShared
         Qt5::Widgets
 )
+
+if(BUILD_UV_TRAJ_PLAN)
+    target_link_libraries(${TARGET_NAME} PUBLIC UVTrajPlan::TrajModule)
+endif()
+target_compile_definitions(${TARGET_NAME} PUBLIC BUILD_UV_TRAJ_PLAN=$<BOOL:${BUILD_UV_TRAJ_PLAN}>)
 
 if(MSVC)
     target_compile_options(${TARGET_NAME} PRIVATE /utf-8)

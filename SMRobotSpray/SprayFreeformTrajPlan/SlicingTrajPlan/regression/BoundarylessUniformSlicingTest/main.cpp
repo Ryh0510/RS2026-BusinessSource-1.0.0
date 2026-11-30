@@ -6,6 +6,76 @@
 
 namespace
 {
+    void checkAverageNormals()
+    {
+        using namespace ModelTrajPlan;
+        auto model = coplanar_checks::cylinder();
+        auto& vertices = model.mainModelData_.m_vertices;
+        // The upper half tapers while the lower half stays vertical.
+        for (size_t i = 0; i < vertices.size(); i += 3) {
+            if (vertices[i + 2] == 1000.0f) {
+                vertices[i] = 300.0f + 0.4f * (vertices[i] - 300.0f);
+                vertices[i + 1] = 300.0f + 0.4f * (vertices[i + 1] - 300.0f);
+            }
+        }
+        std::vector<CuttingPlane> planes(4);
+        for (size_t i = 0; i < planes.size(); ++i) {
+            planes[i].center = Eigen::Vector3d(300, 300, 125 + 250 * i);
+            planes[i].normal = Eigen::Vector3d::UnitZ();
+        }
+        SliceResult rings;
+        coplanar_checks::require(UniformSlicer::convertToCuttingPlanes(rings, &planes, &model), "Tapered ring setup failed");
+        SliceResult slices = rings;
+        slices.internalBoundaries = {rings.internalBoundaries[1], rings.internalBoundaries[2]};
+        slices.usedParams.numTrajectories = 8;
+        slices.usedParams.trajectorySpacing = 30;
+        const auto generate = [&](int mode) {
+            TrajectoryGenerationParams params;
+            params.normalDirectionMode = mode;
+            params.forwardDirectionMode = 2;
+            params.z1Offset = params.z2Offset = params.offsetDistance = 0.0;
+            BoundaryData boundaries;
+            SlicingData slicing;
+            TrajData data;
+            TrajectoryGroupInfo groups;
+            std::vector<TrajectoryPoint> points;
+            TrajectoryGenerator generator;
+            coplanar_checks::require(generator.generateMATLABTrajectory(rings.internalBoundaries.back(),
+                rings.internalBoundaries.front(), slices, params, &model, points, groups, boundaries, slicing, data),
+                "Tapered trajectory generation failed");
+            return points;
+        };
+        const auto original = generate(0);
+        const auto limited = generate(2);
+        coplanar_checks::require(original.size() == limited.size(), "Normal mode changed the sample count");
+        bool kept = false, clamped = false;
+        const auto tilt = [](const TrajectoryPoint& p) {
+            return std::atan2(std::abs(p.pose(2, 2)), p.pose.block<2, 1>(0, 2).norm());
+        };
+        for (size_t first = 0, end = 0; first < original.size(); first = end) {
+            double mean = 0.0;
+            for (end = first; end < original.size() && original[end].trajectory_index == original[first].trajectory_index; ++end) {
+                mean += tilt(original[end]);
+            }
+            mean /= static_cast<double>(end - first);
+            for (size_t i = first; i < end; ++i) {
+                const auto frame = limited[i].pose.block<3, 3>(0, 0);
+                coplanar_checks::require((frame.transpose() * frame).isIdentity(1e-8) &&
+                    std::abs(frame.determinant() - 1.0) < 1e-8, "Average-normal frame is not orthonormal");
+                const double initial = tilt(original[i]);
+                coplanar_checks::require(std::abs(tilt(limited[i]) - std::min(initial, mean)) < 1e-8,
+                    "Point did not honor its trajectory's mean tilt");
+                if (initial < mean - 1e-6) {
+                    kept = true;
+                    coplanar_checks::require(frame.col(2).isApprox(original[i].pose.block<3, 1>(0, 2)),
+                        "In-range original normal changed");
+                }
+                clamped = clamped || initial > mean + 1e-6;
+            }
+        }
+        coplanar_checks::require(kept && clamped, "Fixture did not exercise both sides of the mean");
+    }
+
     ModelTrajPlan::ModelData makeClosedBox()
     {
         ModelTrajPlan::ModelData model;
@@ -155,6 +225,7 @@ int main(int argc, char** argv)
         return 5;
     }
     try {
+        checkAverageNormals();
         coplanar_checks::checkModel(coplanar_checks::cylinder());
         coplanar_checks::checkCoplanarFace(model);
         coplanar_checks::checkFallbackSampling(model);

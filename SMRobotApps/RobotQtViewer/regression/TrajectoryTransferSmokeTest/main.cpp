@@ -54,6 +54,9 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QSettings>
+#include <QMouseEvent>
+#include <QWheelEvent>
+#include <QVariant>
 #include <nlohmann/json.hpp>
 #include <cmath>
 #include <algorithm>
@@ -371,6 +374,309 @@ namespace
         const auto before = actual.worldVisual;
         check(!system.applyToolTcpPreview("other_robot", tcp) && (actual.worldVisual.matrix() - before.matrix()).norm() == 0.,
             "Preview never moves an attachment belonging to another robot");
+    }
+
+
+    void transformInteractionTests()
+    {
+        using namespace motion_planning;
+        Workbenches fixture;
+        StoredMotionPlan original;
+        QString error;
+        auto world = sampleSource(); world.worldCoordinates = true;
+        const bool prepared = PlanningTrajectoryTransfer::makeMotionPlan(world, "fixture_robot", {"slide"}, original, error);
+        check(prepared, "Create a process-linked transform fixture");
+        if(!prepared) return;
+        original.id = "transform_interaction";
+        original.optimizationMetadata = "restore-this-reference";
+        for(const auto& point : original.cartesianControlPoints.points) {
+            robottrajectory::TimedJointPoint joint; joint.time = point.time; joint.q = {point.time*.001};
+            original.trajectory.points.push_back(joint);
+        }
+        const auto store = [&](const StoredMotionPlan& plan, const QString& source) {
+            return fixture.documents.mutateProject(source, ProjectDirtyPolicy::UserEdit,
+                [&](simulation_project::ProjectDocumentService& service, bool& changed, std::string& message) {
+                    changed = MotionPlanningProjectStore::upsertPlan(service.document(), plan, &message); return changed;
+                }).success;
+        };
+        const auto current = [&] { return MotionPlanningProjectStore::plans(fixture.context.document()).front(); };
+        const auto fingerprint = [](const StoredMotionPlan& plan) {
+            simulation_project::ProjectDocument isolated; MotionPlanningProjectStore::upsertPlan(isolated, plan);
+            return isolated.extensions.front().serializedPayload;
+        };
+        const bool stored = store(original, QStringLiteral("fixture"));
+        check(stored, "Store transform fixture with solved joints and metadata");
+        if(!stored) return;
+        fixture.motion.trajectorySelectionChanged(QString::fromStdString(original.id));
+        fixture.session.setDirty(false);
+        const auto open = [&](const std::function<void(QDialog*)>& action) {
+            QTimer::singleShot(0, &fixture.motion, [&] {
+                auto* dialog = fixture.motion.findChild<QDialog*>(QStringLiteral("trajectoryTransformDialog"));
+                check(dialog && dialog->isVisible(), "Production transform dialog opens");
+                if(dialog) action(dialog);
+            });
+            fixture.motion.transformTrajectoryRequested();
+        };
+        open([&](QDialog* dialog) {
+            auto* x = dialog->findChild<QDoubleSpinBox*>(QStringLiteral("transformValue0"));
+            auto* buttons = dialog->findChild<QDialogButtonBox*>(QStringLiteral("trajectoryTransformButtons"));
+            x->setValue(100.); buttons->button(QDialogButtonBox::Ok)->click();
+            const auto first = current();
+            bool cleared = true;
+            for(int i=0; i<6; ++i) cleared &= dialog->findChild<QDoubleSpinBox*>(QStringLiteral("transformValue%1").arg(i))->value()==0.;
+            check(cleared && dialog->findChild<QDoubleSpinBox*>(QStringLiteral("trajectoryLocalRotationAngle"))->value()==0.,
+                "Successful OK clears all translation and rotation inputs");
+            check(dialog->isVisible() && std::abs(first.cartesianControlPoints.points.front().tcpPose.translation().x()-.1)<1.e-12,
+                "OK immediately moves controls and keeps the transform dialog open");
+            check(!fixture.session.isDirty() && first.trajectory.empty(), "Preview preserves dirty state and invalidates stale IK");
+            PlanningDataSnapshot process;
+            check(PlanningTrajectoryTransfer::decode(first.processMetadata, process) &&
+                std::abs(process.trajectory.flattenedPoints().front().tcpPose.translation().x()-.1)<1.e-12,
+                "Preview updates process poses through the shared document path");
+            buttons->button(QDialogButtonBox::Ok)->click();
+            check(fingerprint(first)==fingerprint(current()), "Confirming cleared inputs leaves the applied trajectory unchanged");
+            x->setValue(-50.); buttons->button(QDialogButtonBox::Ok)->click();
+            check(std::abs(current().cartesianControlPoints.points.front().tcpPose.translation().x()-.05)<1.e-12,
+                "The next transform is relative to the last applied trajectory");
+            dialog->findChild<QDoubleSpinBox*>(QStringLiteral("transformValue5"))->setValue(90.);
+            buttons->button(QDialogButtonBox::Ok)->click();
+            x->setValue(10.); buttons->button(QDialogButtonBox::Ok)->click();
+            check((current().cartesianControlPoints.points.front().tcpPose.translation()-Eigen::Vector3d(.01,.05,.1)).norm()<1.e-12,
+                "Successive rotation and translation compose in confirmation order");
+            const QString shot=qEnvironmentVariable("RS_MOTION_PLOT_SCREENSHOT");
+            if(!shot.isEmpty()) dialog->grab().save(shot+QStringLiteral(".transform.png"));
+            buttons->button(QDialogButtonBox::Cancel)->click();
+        });
+        check(fingerprint(current())==fingerprint(original) && !fixture.session.isDirty(),
+            "Cancel exactly restores controls, solved joints, process/optimization metadata and clean state");
+        fixture.session.setDirty(true);
+        open([&](QDialog* dialog) {
+            dialog->findChild<QComboBox*>(QStringLiteral("trajectoryTransformMode"))->setCurrentIndex(1);
+            dialog->findChild<QDoubleSpinBox*>(QStringLiteral("trajectoryLocalRotationAngle"))->setValue(45.);
+            dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+            const auto changed = current().cartesianControlPoints.points.front().tcpPose;
+            check((changed.translation()-original.cartesianControlPoints.points.front().tcpPose.translation()).norm()<1.e-12 &&
+                (changed.linear()-original.cartesianControlPoints.points.front().tcpPose.linear()).norm()>.5,
+                "Local rotation preview changes orientation while preserving position");
+            auto* angle=dialog->findChild<QDoubleSpinBox*>(QStringLiteral("trajectoryLocalRotationAngle"));
+            check(angle->value()==0., "Local rotation also clears after OK");
+            angle->setValue(45.); dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+            const auto expected=Eigen::AngleAxisd(3.14159265358979323846/2., Eigen::Vector3d::UnitZ()).toRotationMatrix();
+            check((current().cartesianControlPoints.points.front().tcpPose.linear()-expected).norm()<1.e-12,
+                "Successive local rotations continue from the last confirmed orientation");
+            dialog->close();
+        });
+        check(fingerprint(current())==fingerprint(original) && fixture.session.isDirty(),
+            "Window close restores the original and preserves a previously dirty project");
+        fixture.session.setDirty(false);
+        open([&](QDialog* dialog) {
+            dialog->findChild<QDoubleSpinBox*>(QStringLiteral("transformValue1"))->setValue(20.);
+            dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+            dialog->findChild<QPushButton*>(QStringLiteral("trajectoryTransformFinish"))->click();
+        });
+        check(fixture.session.isDirty() && current().trajectory.empty() &&
+            std::abs(current().cartesianControlPoints.points.front().tcpPose.translation().y()-.02)<1.e-12,
+            "Finish commits the transformed controls and marks the project dirty");
+        store(original, QStringLiteral("resetFixture")); fixture.session.setDirty(false);
+        open([&](QDialog* dialog) {
+            dialog->findChild<QDoubleSpinBox*>(QStringLiteral("transformValue0"))->setValue(10.);
+            dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+            fixture.documents.mutateProject(QStringLiteral("otherEdit"), ProjectDirtyPolicy::UserEdit,
+                [](simulation_project::ProjectDocumentService& service, bool& changed, std::string&) {
+                    service.document().objects.front().name="External edit survives"; changed=true; return true;
+                });
+        });
+        check(fingerprint(current())==fingerprint(original) && fixture.session.isDirty() &&
+            fixture.context.document().objects.front().name=="External edit survives",
+            "An external edit closes the dialog, rolls back only its preview and preserves other edits");
+    }
+
+    void plotInteractionTests()
+    {
+        QVector<SprayMeasurementPlotSample> samples;
+        for(int i=0; i<20001; ++i) {
+            SprayMeasurementPlotSample row;
+            row.valid = i%499!=0; row.poseValid=true; row.elapsedSeconds=i*.01; row.timeSeconds=2.+i*.01;
+            row.pointIndex=i/10; row.nextPointIndex=row.pointIndex+1; row.fraction=(i%10)/10.;
+            row.distanceMm=100.+12.*std::sin(i*.013); row.angleDegrees=10.+8.*std::cos(i*.007);
+            row.tcpPosition=Eigen::Vector3d(i*.0001,0,.1); row.hitPosition=row.tcpPosition+Eigen::Vector3d(0,0,.1);
+            samples.push_back(row);
+        }
+        SprayMeasurementPlotDialog plot({},QStringLiteral("Continuous dense plot interaction"),nullptr,{},samples);
+        plot.findChild<QTabWidget*>(QStringLiteral("sprayPlotTabs"))->setCurrentIndex(1);
+        plot.show(); QApplication::processEvents();
+        auto* distance=plot.findChild<QWidget*>(QStringLiteral("sprayContinuousDistanceCurve"));
+        auto* angle=plot.findChild<QWidget*>(QStringLiteral("sprayContinuousAngleCurve"));
+        auto* axes=plot.findChild<QComboBox*>(QStringLiteral("sprayPlotZoomAxes"));
+        const auto property=[](QWidget* w,const char* name){return w->property(name).toDouble();};
+        const auto width=[&](QWidget* w){return property(w,"viewXMaximum")-property(w,"viewXMinimum");};
+        const auto height=[&](QWidget* w){return property(w,"viewYMaximum")-property(w,"viewYMinimum");};
+        const double initialWidth=width(distance),initialHeight=height(distance);
+        plot.findChild<QPushButton*>(QStringLiteral("sprayPlotZoomIn"))->click();
+        check(width(distance)<initialWidth && height(distance)<initialHeight && width(distance)==width(angle),
+            "Dense plot zoom updates visible axes and synchronizes both curves");
+        axes->setCurrentIndex(1); const auto previousHeight=height(distance);
+        plot.findChild<QPushButton*>(QStringLiteral("sprayPlotZoomIn"))->click();
+        check(height(distance)==previousHeight, "Horizontal-only zoom leaves the vertical axis unchanged");
+        axes->setCurrentIndex(2); const auto previousWidth=width(distance);
+        plot.findChild<QPushButton*>(QStringLiteral("sprayPlotZoomIn"))->click();
+        check(width(distance)==previousWidth && height(distance)<previousHeight, "Vertical-only zoom preserves the horizontal range");
+        axes->setCurrentIndex(0);
+        const QPointF center(distance->width()/2.,distance->height()/2.);
+        QWheelEvent wheel(center,distance->mapToGlobal(center.toPoint()),QPoint(),QPoint(0,120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+        QApplication::sendEvent(distance,&wheel);
+        check(width(distance)<previousWidth,"Mouse wheel zoom works inside the actual plot");
+        const auto previousLeft=property(distance,"viewXMinimum");
+        QMouseEvent press(QEvent::MouseButtonPress,center,Qt::RightButton,Qt::RightButton,Qt::NoModifier);
+        QMouseEvent drag(QEvent::MouseMove,center+QPointF(25,0),Qt::NoButton,Qt::RightButton,Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease,center+QPointF(25,0),Qt::RightButton,Qt::NoButton,Qt::NoModifier);
+        QApplication::sendEvent(distance,&press); QApplication::sendEvent(distance,&drag); QApplication::sendEvent(distance,&release);
+        check(property(distance,"viewXMinimum")<previousLeft && property(distance,"viewXMinimum")==property(angle,"viewXMinimum"),
+            "Dragging pans both curves with synchronized axes");
+        const QPointF plotCenter(84.+(distance->width()-144.)*.5,35.+(distance->height()-88.)*.5);
+        QMouseEvent selectPoint(QEvent::MouseButtonPress,plotCenter,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(distance,&selectPoint);
+        const int expectedNode=qRound((property(distance,"viewXMinimum")+property(distance,"viewXMaximum"))*.5/.01)+1;
+        check(plot.findChild<QSpinBox*>(QStringLiteral("sprayPlotSampleIndex"))->value()==expectedNode,
+            "Selecting after zoom and pan resolves the correct original continuous sample");
+        auto* first=plot.findChild<QSpinBox*>(QStringLiteral("sprayPlotRangeStart"));
+        auto* last=plot.findChild<QSpinBox*>(QStringLiteral("sprayPlotRangeEnd"));
+        auto* create=plot.findChild<QPushButton*>(QStringLiteral("sprayPlotCreateSubplot"));
+        first->setValue(10010);last->setValue(10001);create->click();
+        check(plot.findChildren<QDialog*>(QStringLiteral("sprayMeasurementSubplotDialog")).empty(), "Reversed sample range is rejected");
+        first->setValue(10001);last->setValue(10101);create->click(); QApplication::processEvents();
+        auto* child=plot.findChild<QDialog*>(QStringLiteral("sprayMeasurementSubplotDialog"));
+        check(child && child->isVisible() && !child->isModal(), "Selected interval opens as an independent nonmodal subplot");
+        if(child) {
+            auto* curve=child->findChild<QWidget*>(QStringLiteral("sprayContinuousDistanceCurve"));
+            auto* selected=child->findChild<QSpinBox*>(QStringLiteral("sprayPlotSampleIndex"));
+            auto* info=child->findChild<QLabel*>(QStringLiteral("sprayPlotSelectedInfo"));
+            check(curve->property("sampleCount").toInt()==101 && property(curve,"viewXMinimum")==100. &&
+                property(curve,"viewXMaximum")==101. && selected->minimum()==10001 && selected->maximum()==10101,
+                "Subplot retains exact inclusive sample range, original time and absolute node ordinals");
+            selected->setValue(10006);
+            check(info->text().contains(QStringLiteral("102.050000")) && info->text().contains(QStringLiteral("#1001")) &&
+                info->text().contains(QStringLiteral("50.00%")), "Subplot point inspection preserves original time and trajectory-segment correspondence");
+            const double mainWidth=width(distance),mainLeft=property(distance,"viewXMinimum");
+            child->findChild<QPushButton*>(QStringLiteral("sprayPlotZoomIn"))->click();
+            check(width(distance)==mainWidth && property(distance,"viewXMinimum")==mainLeft && distance->property("sampleCount").toInt()==20001,
+                "Zooming a subplot never changes the original view or its full data");
+            const QString shot=qEnvironmentVariable("RS_MOTION_PLOT_SCREENSHOT");
+            if(!shot.isEmpty()) {plot.grab().save(shot);child->grab().save(shot+QStringLiteral(".subplot.png"));}
+            child->close(); QApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+        }
+        plot.findChild<QPushButton*>(QStringLiteral("sprayPlotResetZoom"))->click();
+        check(width(distance)==initialWidth && height(distance)==initialHeight, "Reset restores the complete dense plot");
+        first->setValue(20001);last->setValue(20001);create->click();
+        child=plot.findChild<QDialog*>(QStringLiteral("sprayMeasurementSubplotDialog"));
+        check(child && child->findChild<QWidget*>(QStringLiteral("sprayContinuousDistanceCurve"))->property("sampleCount").toInt()==1,
+            "A single endpoint also produces a valid subplot");
+        if(child) {
+            auto* curve=child->findChild<QWidget*>(QStringLiteral("sprayContinuousDistanceCurve"));
+            check(std::abs((property(curve,"viewXMinimum")+property(curve,"viewXMaximum"))*.5-200.)<1.e-12,
+                "Single-sample subplot centers on its original elapsed time");
+            child->close();
+        }
+        plot.close(); QApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+    }
+
+
+    void inspectionSubplotTests()
+    {
+        Workbenches fixture(true, true, true);
+        auto document=fixture.context.document();
+        document.attachmentAssets.front().visible=true;
+        document.mountedAttachments.front().visible=true;
+        document.robotMounts.front().linkToMount.x=.03;
+        document.robotMounts.front().linkToMount.pitch=.2;
+        document.attachmentAssets.front().functionalFrames.front().assetMountToFrame.z=.15;
+        document.attachmentAssets.front().functionalFrames.front().assetMountToFrame.roll=.3;
+        check(fixture.documentViewport.loadProjectDocument(document,fixture.folder).success,
+            "Load a six-axis inspection robot with calibrated mounted tool");
+        const QString robot=QStringLiteral("fixture_robot");
+        const std::vector<std::string> names={"j0","j1","j2","j3","j4","j5"};
+        const std::vector<double> seed={.2,-.4,.5,.2,.6,-.2};
+        const auto fk=fixture.services.robotForwardKinematics(robot,names,true);
+        check(bool(fk), "Inspection FK includes the calibrated actual tool");
+        if(!fk) return;
+        const auto pose=[](const simulation_project::TransformDesc& p) {
+            Eigen::Isometry3d t=Eigen::Isometry3d::Identity();
+            t.translation()=Eigen::Vector3d(p.x,p.y,p.z);
+            t.linear()=(Eigen::AngleAxisd(p.yaw,Eigen::Vector3d::UnitZ())*
+                Eigen::AngleAxisd(p.pitch,Eigen::Vector3d::UnitY())*
+                Eigen::AngleAxisd(p.roll,Eigen::Vector3d::UnitX())).toRotationMatrix();
+            return t;
+        };
+        simulation_project::TransformDesc initialLink;
+        check(fixture.viewport.robotLinkTransform("fixture_robot","Link6",initialLink), "Read the actual mounting link");
+        const Eigen::Isometry3d linkFromTcp=pose(initialLink).inverse()*fk(seed);
+        QVector<SprayMeasurementPlotSample> rows;
+        for(int i=0;i<5;++i) {
+            auto q=seed;q[0]+=.02*i;q[1]-=.01*i;q[5]+=.015*i;
+            SprayMeasurementPlotSample row;row.pointIndex=i;row.nextPointIndex=i;row.elapsedSeconds=i*.1;row.timeSeconds=2.+i*.1;
+            row.poseValid=true;row.tcpPoseAvailable=true;row.tcpPose=fk(q);row.tcpPosition=row.tcpPose.translation();
+            row.sprayDirection=row.tcpPose.linear().col(2);row.distanceMm=100.;row.valid=true;
+            row.hitPosition=row.tcpPosition+row.sprayDirection*.1;row.surfaceNormal=-row.sprayDirection;
+            if(i==0 || i==4) row.runtimeJointValues=q;
+            if(i==3) {row.tcpPose.translation()=Eigen::Vector3d(20,20,20);row.tcpPosition=row.tcpPose.translation();}
+            rows.push_back(row);
+        }
+        const auto factory=[&](QWidget* parent) {return fixture.services.createSprayInspectionView(parent,robot,names,{});};
+        SprayMeasurementPlotDialog plot({rows.front()},QStringLiteral("Mounted tool inspection regression"),nullptr,factory,rows);
+        auto* tabs=plot.findChild<QTabWidget*>(QStringLiteral("sprayPlotTabs"));tabs->setCurrentIndex(1);
+        plot.show(); QApplication::processEvents();
+        const auto render=[](QDialog* dialog) {
+            auto* view=dialog->findChild<RobotViewport*>(QStringLiteral("sprayPlotGeometryView"));
+            QElapsedTimer settle;settle.start();while(settle.elapsed()<80) QApplication::processEvents();
+            if(view) view->grabFramebuffer();
+            return view;
+        };
+        auto* mainView=render(&plot);
+        const auto attached=[&](RobotViewport* view,const SprayMeasurementPlotSample& row) {
+            if(!view) return false;
+            simulation_project::TransformDesc link;
+            if(!view->robotLinkTransform("fixture_robot","Link6",link)) return false;
+            const auto measurement=view->sprayMeasurement(robot,QStringLiteral("burnner"));
+            return measurement.tcpPoseAvailable &&
+                (measurement.tcpPose.matrix()-row.tcpPose.matrix()).norm()<1.e-5 &&
+                (pose(link)*linkFromTcp).matrix().isApprox(measurement.tcpPose.matrix(),1.e-6);
+        };
+        check(mainView && mainView->property("sprayInspectionPoseMode").toString()==QStringLiteral("joints") && attached(mainView,rows[0]),
+            "Known joint samples show the complete robot with the tool still mounted");
+        plot.findChild<QSpinBox*>(QStringLiteral("sprayPlotRangeStart"))->setValue(2);
+        plot.findChild<QSpinBox*>(QStringLiteral("sprayPlotRangeEnd"))->setValue(5);
+        plot.findChild<QPushButton*>(QStringLiteral("sprayPlotCreateSubplot"))->click();
+        auto* child=plot.findChild<QDialog*>(QStringLiteral("sprayMeasurementSubplotDialog"));
+        check(child!=nullptr, "Create a real-scene continuous subplot");
+        if(!child) return;
+        auto* childView=render(child);
+        check(childView && childView!=mainView && childView->property("sprayInspectionPoseMode").toString()==QStringLiteral("ik") && attached(childView,rows[1]),
+            "A Cartesian-only subplot sample solves its actual-model arm pose and preserves the mount/TCP calibration");
+        auto* index=child->findChild<QSpinBox*>(QStringLiteral("sprayPlotSampleIndex"));index->setValue(3);render(child);
+        check(attached(childView,rows[2]) && attached(mainView,rows[0]),
+            "Changing a subplot point moves arm and tool together without changing the parent scene");
+        const auto shot=qEnvironmentVariable("RS_MOTION_PLOT_SCREENSHOT");
+        if(!shot.isEmpty()) child->grab().save(shot+QStringLiteral(".mounted.png"));
+        index->setValue(4);render(child);
+        check(childView->property("sprayInspectionPoseMode").toString()==QStringLiteral("tcp-only") &&
+            childView->findChild<QLabel*>(QStringLiteral("sprayInspectionMetrics"))->text().contains(QStringLiteral("\u4ec5\u663e\u793a\u55b7\u67aa")),
+            "An unreachable TCP explicitly falls back to a tool-only preview");
+        index->setValue(5);render(child);
+        check(childView->property("sprayInspectionPoseMode").toString()==QStringLiteral("joints") && attached(childView,rows[4]),
+            "Switching back to recorded joints restores the mounted robot and clears the independent tool override");
+        // A mismatch must be solved from TCP, never presented as a valid encoder pose.
+        auto inspection=factory(nullptr);auto* mismatchView=qobject_cast<RobotViewport*>(inspection.widget);
+        SprayMeasurementResult measured;measured.poseValid=true;measured.tcpPoseAvailable=true;measured.tcpPose=rows[2].tcpPose;
+        measured.tcpPosition=measured.tcpPose.translation();
+        inspection.select(measured,seed);
+        mismatchView->show();QApplication::processEvents();mismatchView->grabFramebuffer();
+        check(mismatchView->property("sprayInspectionPoseMode").toString()==QStringLiteral("ik") && attached(mismatchView,rows[2]),
+            "Inconsistent saved joints are rejected in favour of a verified TCP solution");
+        delete mismatchView;
+        child->close();plot.close();QApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+        bool mainUnchanged=true;
+        for(std::size_t i=0;i<names.size();++i) mainUnchanged &= std::abs(fixture.viewport.robotJointValue(robot,QString::fromStdString(names[i]))-seed[i])<1.e-12;
+        check(mainUnchanged,"Inspection IK never changes main scene joints");
     }
 
     void directSprayTests()
@@ -1556,7 +1862,7 @@ int main(int argc,char** argv)
     if(mode=="--data") dataTests();
     else if(mode=="--workbenches") workbenchTests();
     else if(mode=="--collision-conditions") collisionConditionTests();
-    else if(mode=="--spray-direct") { toolTcpPreviewTests(); directSprayTests(); }
+    else if(mode=="--spray-direct") { transformInteractionTests(); plotInteractionTests(); inspectionSubplotTests(); toolTcpPreviewTests(); directSprayTests(); }
     else if(mode=="--spray-direct-project" && argc >= 4) directSprayProjectTest(std::filesystem::u8path(argv[2]), std::filesystem::u8path(argv[3]));
     else if(mode=="--collision-mounts") collisionMountTests();
     else if(mode=="--xyzr") xyzrTests();

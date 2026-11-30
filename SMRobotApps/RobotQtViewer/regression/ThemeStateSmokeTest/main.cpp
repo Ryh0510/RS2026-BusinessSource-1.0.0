@@ -4,6 +4,17 @@
 #include "ToolSetupViewModel.h"
 #include "ToolSetupWidget.h"
 #include "MotionControlWidget.h"
+#include "MotionControlModuleController.h"
+#include "RobotQtViewerDocumentContext.h"
+#include "RobotQtViewerDocumentController.h"
+#include "RobotQtViewerEventHub.h"
+#include "RobotQtViewerSelectionModel.h"
+#include "RobotQtViewerViewportPreviewState.h"
+#include "RobotQtViewerOperationStatus.h"
+#include <RobotRuntime/RobotTrajectoryExecutionSession.h>
+#include <ProjectMotionPlanning/CoordinatedInverseKinematics.h>
+#include <QEventLoop>
+#include <QTimer>
 #include "CameraPreviewWidget.h"
 
 #include <QApplication>
@@ -32,6 +43,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 
 void verifyToolSetupMountTasks();
@@ -278,6 +290,105 @@ namespace
             "Tool Setup task tabs were not restored after mount editing");
         require(!applyTask->isEnabled() && !cancelTask->isEnabled(),
             "Tool Setup task commands did not return to selection state");
+    }
+
+    void verifyRobotRunPlayback()
+    {
+        using namespace robot_qt_viewer;
+        struct RunService final : robotruntime::IRobotRunService {
+            robotruntime::RobotTrajectoryExecutionSession session;
+            std::map<std::string, double> positions;
+            bool jointValue(const std::string&, const std::string& name, double& value) const override
+            {
+                const auto joint = positions.find(name);
+                value = joint == positions.end() ? 0.0 : joint->second;
+                return true;
+            }
+            robotruntime::RobotRunCommandResult setJointValue(const std::string&, const std::string&, double) override { return {true, {}}; }
+            robotruntime::RobotRunCommandResult setAutoMotion(const std::string&, bool, double, double) override { return {true, {}}; }
+            robotruntime::RobotRunCommandResult loadTrajectory(const std::string& robot, const std::string& id,
+                const std::vector<std::string>&, const robottrajectory::JointTrajectory& trajectory) override
+            { return session.load(robot, id, trajectory); }
+            robotruntime::RobotRunCommandResult startTrajectory() override { return session.start(); }
+            robotruntime::RobotRunCommandResult pauseTrajectory() override { return session.pause(); }
+            robotruntime::RobotRunCommandResult stopTrajectory() override { return session.stop(); }
+            robotruntime::RobotRunCommandResult stepTrajectory(double time) override { return session.step(time); }
+            robotruntime::RobotRunExecutionSnapshot trajectorySnapshot() const override { return session.snapshot(); }
+        } service;
+        simulation_project::ProjectSession project;
+        RobotQtViewerEventHub hub;
+        RobotQtViewerDocumentController document(project, hub);
+        RobotQtViewerSelectionModel selection(hub);
+        RobotQtViewerViewportPreviewState preview(hub);
+        RobotQtViewerOperationStatusStore status(hub);
+        RobotQtViewerDocumentContext context(project, document, selection, preview, hub, status);
+        MotionControlWidget widget;
+        MotionControlModuleController controller(widget, context, service);
+        motion_planning::StoredMotionPlan trajectory;
+        trajectory.id = "timer_fixture";
+        trajectory.robotId = "test_robot";
+        trajectory.jointNames = {"joint"};
+        trajectory.trajectory.points = {{0, {0}, {}, {}}, {5, {1}, {}, {}}};
+        std::string message;
+        require(motion_planning::MotionPlanningProjectStore::upsertPlan(project.document(), trajectory, &message),
+            "Could not create Robot Run playback fixture");
+        controller.setWorkbenchActive(true);
+        controller.setRobotRuntime("test_robot", {"joint"}, {"revolute"});
+        widget.trajectoryLoadRequested("timer_fixture");
+        require(service.trajectorySnapshot().state == robotruntime::RobotRunExecutionState::Ready, "Playback failed to load");
+        widget.trajectoryStartRequested();
+        QEventLoop loop;
+        QTimer::singleShot(200, &loop, &QEventLoop::quit);
+        loop.exec();
+        require(service.trajectorySnapshot().time > 0.05, "Running trajectory clock did not advance");
+        widget.trajectoryPauseRequested();
+        require(service.trajectorySnapshot().state == robotruntime::RobotRunExecutionState::Paused, "Pause did not reach runtime");
+
+        simulation_project::RobotDesc robot;
+        robot.id = "panda";
+        robot.sourceType = "urdf";
+        const auto modelPath = std::filesystem::u8path(ROBOT_RUN_PANDA_FIXTURE);
+        robot.sourcePath = modelPath.generic_u8string();
+        robot.initialJoints = {{"panda_joint1", .1}, {"panda_joint2", -.45}, {"panda_joint3", .1},
+            {"panda_joint4", -1.6}, {"panda_joint5", .1}, {"panda_joint6", 1.35}, {"panda_joint7", .4},
+            {"turntable_joint", 0}};
+        project.document().robots.push_back(robot);
+        const auto model = motion_planning::ProjectCoordinatedKinematics::create(
+            project.document(), modelPath.parent_path(), robot.id, "", "", message);
+        require(bool(model.forward), message.c_str());
+        motion_planning::StoredMotionPlan cartesian;
+        cartesian.id = "coordinated_cartesian_fixture";
+        cartesian.robotId = robot.id;
+        QStringList names, revoluteTypes;
+        for(std::size_t i = 0; i < model.jointNames.size(); ++i) {
+            names << QString::fromStdString(model.jointNames[i]);
+            revoluteTypes << QStringLiteral("revolute");
+            service.positions.emplace(model.jointNames[i], model.seed[i]);
+        }
+        for(int i = 0; i < 3; ++i) {
+            auto joints = model.seed;
+            joints.front() += .002 * i;
+            robottrajectory::TimedCartesianPoint point;
+            point.time = .1 * i;
+            point.tcpPose = model.forward(joints).worldTcp;
+            cartesian.cartesianControlPoints.points.push_back(point);
+        }
+        require(motion_planning::MotionPlanningProjectStore::upsertPlan(project.document(), cartesian, &message),
+            "Could not create Cartesian Panda playback fixture");
+        controller.setRobotRuntime(QStringLiteral("panda"), names, revoluteTypes);
+        controller.selectRobot(QStringLiteral("panda"));
+        widget.selectTrajectory(QString::fromStdString(cartesian.id));
+        widget.trajectoryLoadRequested(QString::fromStdString(cartesian.id));
+        QTimer poll;
+        QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+        QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
+            if(service.trajectorySnapshot().trajectoryId == cartesian.id) loop.quit();
+        });
+        poll.start(25);
+        loop.exec();
+        const auto prepared = service.trajectorySnapshot();
+        require(prepared.trajectoryId == cartesian.id && prepared.state == robotruntime::RobotRunExecutionState::Ready,
+            "Robot Run did not load the coordinated result under the selected trajectory ID");
     }
 
     void verifyRobotRunCollisionResults(QApplication& application)
@@ -760,6 +871,7 @@ int main(int argc, char** argv)
         verifyToolSetupMountTasks();
         verifyToolRolesAndTcp();
         verifyRobotRunCollisionResults(application);
+        verifyRobotRunPlayback();
         verifyCameraPreviewLocalResize(application);
         verifyPlatformConfigurationDialog(application);
         std::cout << "RobotQtViewer theme state smoke passed\n";

@@ -224,6 +224,9 @@ add_custom_target(${APP_TARGET_NAME}RuntimeConfig
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${SMROBOT_DATA_ROOT}/shader_gen2"
         "$<TARGET_FILE_DIR:${APP_TARGET_NAME}>/data/shader_gen2"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${PROJECT_SOURCE_DIR}/data/robot/franka_panda_turntable"
+        "$<TARGET_FILE_DIR:${APP_TARGET_NAME}>/data/robot/franka_panda_turntable"
     COMMENT "Deploy RobotQtViewer runtime configuration, scene assets and environment"
     VERBATIM
 )
@@ -253,6 +256,8 @@ if(ExportPacakge${PACKAGE_NAME})
         DESTINATION ${PACKAGE_NAME}/bin/data/environments/factory-detailed/runtime)
     install(DIRECTORY ${SMROBOT_DATA_ROOT}/shader_gen2/
         DESTINATION ${PACKAGE_NAME}/bin/data/shader_gen2)
+    install(DIRECTORY ${PROJECT_SOURCE_DIR}/data/robot/franka_panda_turntable/
+        DESTINATION ${PACKAGE_NAME}/bin/data/robot/franka_panda_turntable)
     install(FILES
         $<TARGET_RUNTIME_DLLS:${APP_TARGET_NAME}>
         DESTINATION ${PACKAGE_NAME}/bin

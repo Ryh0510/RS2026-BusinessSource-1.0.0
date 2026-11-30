@@ -2,7 +2,9 @@
 #include <CalibrationInstructionTranslation/TransformUtils.h>
 #include <SprayThicknessPredictionOpenGL/OpenGLThicknessPredictionBackend.h>
 #include <GLRuntime/GLRuntime.h>
+#if BUILD_UV_TRAJ_PLAN
 #include <UVTrajPlan/UvPlanningSession.h>
+#endif
 #include <QTemporaryDir>
 #include <QGuiApplication>
 #include <fstream>
@@ -104,6 +106,7 @@ void thicknessTest()
         << "; finite field, symmetry and exposure scaling: passed\n";
 }
 
+#if BUILD_UV_TRAJ_PLAN
 void uvTest()
 {
     QTemporaryDir temporary;
@@ -147,12 +150,16 @@ void uvTest()
     std::cout << "Real UV unfolding, scan generation, PAQ export and stage invalidation: passed; points=" << count << '\n';
 }
 
+#endif
+
 int main(int argc,char** argv)
 {
     QGuiApplication app(argc,argv);
     try {
         if(argc>1 && std::string(argv[1])=="--calibration") calibrationTest();
+#if BUILD_UV_TRAJ_PLAN
         else if(argc>1 && std::string(argv[1])=="--uv-pipeline") uvTest();
+#endif
         else thicknessTest();
         return 0;
     } catch(const std::exception& error) {std::cerr<<error.what()<<'\n';return 1;}

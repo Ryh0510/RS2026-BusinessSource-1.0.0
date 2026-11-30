@@ -62,6 +62,12 @@ set(_optimization_algorithm_dir "${PROJECT_SOURCE_DIR}/SMRobotSpray/SprayTraject
 add_subdirectory("${_optimization_algorithm_dir}" "${CMAKE_CURRENT_BINARY_DIR}/chaomai_plane_kernel")
 target_sources(${TARGET_NAME} PRIVATE $<TARGET_OBJECTS:ChaomaiPlaneOptimizer>)
 target_include_directories(${TARGET_NAME} PRIVATE "${_optimization_algorithm_dir}")
+set(_jinhua_algorithm_dir "${PROJECT_SOURCE_DIR}/SMRobotSpray/SprayTrajectoryOptimization/algorithms/jinhua_speed")
+add_subdirectory("${_jinhua_algorithm_dir}" "${CMAKE_CURRENT_BINARY_DIR}/jinhua_speed_kernel")
+target_sources(${TARGET_NAME} PRIVATE $<TARGET_OBJECTS:JinhuaSpeedOptimizer>
+    ../TrajectoryOptimizationWorkbench/JinhuaSpeedOptimizationService.cpp)
+target_include_directories(${TARGET_NAME} PRIVATE "${_jinhua_algorithm_dir}")
+
 add_library(SMRobotWorkbenchPaintingAnalysis::${TARGET_NAME} ALIAS ${TARGET_NAME})
 
 target_include_directories(${TARGET_NAME}

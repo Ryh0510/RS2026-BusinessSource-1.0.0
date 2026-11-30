@@ -9,6 +9,7 @@ cmake_minimum_required( VERSION 3.20 )
 # Acquire before dependency preparation, project(), and header staging.
 file(LOCK "${CMAKE_BINARY_DIR}/.rs2026-configure.lock"
     GUARD PROCESS TIMEOUT 180)
+option(BUILD_UV_TRAJ_PLAN "Build UV surface trajectory planning" ON)
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/PrepareFreeformDependencies.cmake")
 
 ######################################################################################

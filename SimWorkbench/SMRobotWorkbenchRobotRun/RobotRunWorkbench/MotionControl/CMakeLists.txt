@@ -3,6 +3,10 @@ cmake_minimum_required(VERSION 3.20)
 set(TARGET_NAME RobotRunMotionControl)
 
 set(SOURCES
+    TrajectoryFileController.cpp
+    TrajectoryPlacementController.cpp
+    TrajectoryOptimizationController.cpp
+    CoordinatedMotionController.cpp
     MotionControlModuleController.cpp
     MotionControlModuleController.h
     MotionControlWidget.cpp
@@ -25,11 +29,12 @@ target_include_directories(${TARGET_NAME}
 
 target_link_libraries(${TARGET_NAME}
     PUBLIC
+        SMRobotMotionPlanning::MotionPlanningCore
         $<BUILD_INTERFACE:RobotQtModulesShared>
         $<INSTALL_INTERFACE:SMRobotWorkbenchCommon::RobotQtModulesShared>
     PRIVATE
+        SMRobotMotionPlanning::ProjectMotionPlanning
         SMRobotCore::RobotRuntime
-        SMRobotMotionPlanning::MotionPlanningCore
         SMRobotWorkbenchCommon::CollisionRuntimeResultsView
         $<BUILD_INTERFACE:RobotQtModulesCoreWidgets>
         $<INSTALL_INTERFACE:SMRobotWorkbenchCommon::RobotQtModulesCoreWidgets>
@@ -54,6 +59,7 @@ if(ExportPacakge${PACKAGE_NAME})
         SMRobotWorkbenchCommon::CollisionRuntimeResultsView
         SMRobotCore::RobotRuntime
         SMRobotMotionPlanning::MotionPlanningCore
+        SMRobotMotionPlanning::ProjectMotionPlanning
     )
 
     set(${TARGET_NAME}_INSTALL_HEADER_STAGING_DIR

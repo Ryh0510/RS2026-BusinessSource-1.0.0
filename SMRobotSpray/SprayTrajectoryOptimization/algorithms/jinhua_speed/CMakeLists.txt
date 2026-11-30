@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.20)
+# Optimize only the numeric domain kernel; retain Debug checks in the viewer.
+if(MSVC)
+    string(REPLACE "/RTC1" "" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+    string(REPLACE "/Od" "" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+endif()
+add_library(JinhuaSpeedOptimizer OBJECT JinhuaSpeedOptimizer.cpp JinhuaSpeedOptimizer.h)
+target_link_libraries(JinhuaSpeedOptimizer PRIVATE Eigen3::Eigen nlohmann_json::nlohmann_json SMRobotSpray::SprayThicknessPrediction)
+target_compile_features(JinhuaSpeedOptimizer PRIVATE cxx_std_17)
+set_target_properties(JinhuaSpeedOptimizer PROPERTIES AUTOMOC OFF FOLDER SMRobotSpray)
+if(MSVC)
+    target_compile_options(JinhuaSpeedOptimizer PRIVATE /O2 /Ob2 /utf-8)
+endif()

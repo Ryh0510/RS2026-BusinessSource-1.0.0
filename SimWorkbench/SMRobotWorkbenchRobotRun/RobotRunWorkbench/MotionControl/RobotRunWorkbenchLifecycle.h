@@ -6,11 +6,15 @@
 #include "RobotRunWorkbenchShellPort.h"
 
 #include <functional>
+#include <string>
+#include <vector>
 
 class QObject;
 class QDockWidget;
 class QMainWindow;
 class QWidget;
+
+namespace motion_planning { struct StoredMotionPlan; }
 
 namespace robotruntime
 {
@@ -29,6 +33,8 @@ namespace robot_qt_viewer
         RobotQtViewerDocumentViewRegistry* documentViewRegistry = nullptr;
         robotruntime::IRobotRunService* runService = nullptr;
         QMainWindow* mainWindow = nullptr;
+        std::function<bool(const QString&, const std::vector<std::string>&,
+            motion_planning::StoredMotionPlan&, QString&)> freeformPlanProvider;
         QString detailsTitle;
         std::function<void(const QString&, int)> showStatus;
         std::function<void(bool)> collisionQueriesChanged;

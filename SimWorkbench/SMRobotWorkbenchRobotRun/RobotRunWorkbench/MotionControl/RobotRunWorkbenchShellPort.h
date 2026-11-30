@@ -15,6 +15,7 @@ namespace robot_qt_viewer
             const QStringList& movableJoints,
             const QStringList& movableJointTypes) = 0;
         virtual void handleRobotStateUpdated() = 0;
+        virtual void selectFreeformTrajectory() = 0;
         virtual void clearRuntime() = 0;
     };
 }

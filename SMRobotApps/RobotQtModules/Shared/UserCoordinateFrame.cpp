@@ -1,5 +1,10 @@
 #include "UserCoordinateFrame.h"
 #include "SceneEntitySemantics.h"
+#include "PlanningDataSource.h"
+#include "RobotQtViewerDocumentContext.h"
+#include "RobotQtViewerDocumentController.h"
+#include <SimulationProject/ProjectDocumentService.h>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <algorithm>
@@ -70,6 +75,85 @@ bool belongsToUserFrame(const simulation_project::ProjectDocument& doc,const sim
 {
     return !objectAttachment(doc,o.id) && sceneObjectRole(doc,o)=="workpiece";
 }
+bool stageFreeformWorkpiece(simulation_project::ProjectDocument& document, const std::string& objectId,
+    bool atUserFrame, Eigen::Isometry3d& poseDelta)
+{
+    const auto object = std::find_if(document.objects.begin(), document.objects.end(),
+        [&](const auto& entry) { return entry.id == objectId; });
+    if(object == document.objects.end() || !belongsToUserFrame(document, *object)) return false;
+    const auto key = "rws.freeform.placement." + objectId;
+    const auto state = std::find_if(document.extensions.begin(), document.extensions.end(),
+        [&](const auto& entry) { return entry.key == key; });
+
+    const auto current = coordinateTransform(object->transform);
+    if(atUserFrame) {
+        if(state != document.extensions.end() || coordinateFrameDeleted(document, "user")) return false;
+        const auto placement = userCoordinateFrame(document);
+        const auto target = coordinateTransform(placement);
+        if(target.matrix().isApprox(current.matrix(), 1e-12)) return false;
+        const auto& original = object->transform;
+        const auto savedPose = QJsonArray{original.x, original.y, original.z, original.roll, original.pitch, original.yaw};
+        simulation_project::ProjectExtensionDesc entry;
+        entry.key = key;
+        entry.version = 1;
+        entry.serializedPayload = QJsonDocument(savedPose).toJson(QJsonDocument::Compact).toStdString();
+        document.extensions.push_back(std::move(entry));
+        poseDelta = target * current.inverse();
+        object->transform = placement;
+    } else {
+        if(state == document.extensions.end()) return false;
+        const auto savedPose = QJsonDocument::fromJson(QByteArray::fromStdString(state->serializedPayload)).array();
+        if(state->version != 1 || savedPose.size() != 6 ||
+            std::any_of(savedPose.begin(), savedPose.end(), [](const auto& value) { return !value.isDouble(); })) {
+            throw std::runtime_error("Invalid saved freeform workpiece pose");
+        }
+        simulation_project::TransformDesc restored;
+        restored.x = savedPose[0].toDouble();
+        restored.y = savedPose[1].toDouble();
+        restored.z = savedPose[2].toDouble();
+        restored.roll = savedPose[3].toDouble();
+        restored.pitch = savedPose[4].toDouble();
+        restored.yaw = savedPose[5].toDouble();
+        poseDelta = coordinateTransform(restored) * current.inverse();
+        object->transform = restored;
+        document.extensions.erase(state);
+    }
+    return true;
+}
+
+QString applyFreeformWorkpiecePlacement(RobotQtViewerDocumentContext& context,
+    PlanningDataSource& source, bool atUserFrame,
+    const std::function<bool(const simulation_project::ProjectDocument&)>& applyToScene)
+{
+    if(!source.snapshot().hasModel()) return {};
+    try {
+        const auto previous = context.document();
+        auto candidate = previous;
+        Eigen::Isometry3d poseDelta = Eigen::Isometry3d::Identity();
+        if(!stageFreeformWorkpiece(candidate, source.snapshot().modelObjectId.toStdString(),
+            atUserFrame, poseDelta)) return {};
+
+        const auto dirty = context.projectSession().isDirty();
+        const auto result = context.documentController().mutateProject(QStringLiteral("freeformWorkpiecePlacement"),
+            ProjectDirtyPolicy::UserEdit, [&](simulation_project::ProjectDocumentService& service,
+                bool& changed, std::string&) {
+                service.document() = candidate;
+                changed = true;
+                return true;
+            });
+        if(!result.success) return result.message;
+        if(!applyToScene(candidate)) {
+            context.documentController().restoreProjectSnapshot(QStringLiteral("freeformWorkpiecePlacementRollback"),
+                previous, dirty);
+            return QStringLiteral("Could not apply the curve workpiece placement to the scene.");
+        }
+        source.rebaseUserFrame(poseDelta);
+        return {};
+    } catch(const std::exception& error) {
+        return QString::fromUtf8(error.what());
+    }
+}
+
 void changeUserCoordinateFrame(simulation_project::ProjectDocument& doc,const simulation_project::TransformDesc& pose)
 {
     const Eigen::Isometry3d delta=coordinateTransform(pose)*coordinateTransform(userCoordinateFrame(doc)).inverse();

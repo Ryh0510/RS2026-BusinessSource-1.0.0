@@ -1903,9 +1903,10 @@ void RobotViewport::paintGL()
 
     if(m_inspectionPending) {
         m_scene->setCollisionQueriesEnabled(false);
-        m_scene->setRobotJointValues(m_inspectionRobot.toStdString(),m_inspectionNames,m_inspectionJoints);
+        const bool jointPoseApplied = m_scene->setRobotJointValues(
+            m_inspectionRobot.toStdString(),m_inspectionNames,m_inspectionJoints);
         m_scene->setSprayInspectionMeasurement(m_inspectionMeasurement,
-            m_inspectionRobot.toStdString(), m_inspectionNames.empty() || m_inspectionJoints.empty());
+            m_inspectionRobot.toStdString(), !jointPoseApplied);
         m_inspectionPending=false;
     }
     if(m_inspectionFocusPending) {m_scene->focusSprayInspection();m_inspectionFocusPending=false;}

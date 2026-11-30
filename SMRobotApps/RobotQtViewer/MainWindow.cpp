@@ -14,6 +14,7 @@
 #include "CalibrationTranslationWorkbenchContribution.h"
 #include "DigitalTwinWorkbenchContribution.h"
 #include "MotionPlanningWorkbenchLifecycle.h"
+#include "PlanningTrajectoryTransfer.h"
 #include "RobotRunWorkbenchLifecycle.h"
 #include "RobotRunWorkbenchShellPort.h"
 #include "RobotQtViewerPlatformConfigurationDialog.h"
@@ -1745,6 +1746,7 @@ void MainWindow::enterWorkbench(
         return;
     }
 
+    const auto previousId = m_workbenchManager.activeDescriptor().id;
     const robot_qt_viewer::RobotQtViewerWorkbenchTransitionResult transition =
         m_workbenchTransitionCoordinator->requestTransition(workbenchId, sourceId, this);
     if(!transition.succeeded()) {
@@ -1753,6 +1755,22 @@ void MainWindow::enterWorkbench(
             QStringLiteral("Finish or cancel the current task first."));
         updateWorkbenchActions();
         return;
+    }
+
+    QString placementError;
+    const QString freeformId = QString::fromLatin1(robot_qt_viewer::kFreeformTrajPlanWorkbenchId);
+    const bool handoffToRun = previousId == freeformId && workbenchId ==
+        robot_qt_viewer::robotQtViewerWorkbenchId(robot_qt_viewer::RobotQtViewerWorkbenchKind::Motion);
+    if(m_viewport && m_freeformTrajPlanDataSource && previousId != workbenchId &&
+        (handoffToRun || workbenchId == freeformId)) {
+        placementError = robot_qt_viewer::applyFreeformWorkpiecePlacement(m_documentContext,
+            *m_freeformTrajPlanDataSource, handoffToRun, [this](const auto& document) {
+                return m_viewport->applyUserCoordinateFrameDocument(document);
+            });
+        if(placementError.isEmpty() && handoffToRun && m_robotRunWorkbenchPort &&
+            m_freeformTrajPlanDataSource->snapshot().hasTrajectory()) {
+            m_robotRunWorkbenchPort->selectFreeformTrajectory();
+        }
     }
 
     robot_qt_viewer::RobotQtViewerEvent taskEvent;
@@ -1773,7 +1791,9 @@ void MainWindow::enterWorkbench(
     robot_qt_viewer::RobotQtViewerEvent event;
     event.kind = robot_qt_viewer::RobotQtViewerEventKind::StatusMessageRequested;
     event.sourceId = sourceId;
-    event.message = QString("Workbench: %1").arg(workbench->descriptor.displayName);
+    event.message = placementError.isEmpty()
+        ? QString("Workbench: %1").arg(workbench->descriptor.displayName)
+        : placementError;
     m_eventHub.publish(event);
 }
 
@@ -3235,6 +3255,17 @@ void MainWindow::initializeWorkbenchContributions()
         composition.documentContext = &m_documentContext;
         composition.documentViewRegistry = &m_documentViewRegistry;
         composition.runService = m_robotRunService.get();
+        composition.freeformPlanProvider = [this](const QString& robot,
+            const std::vector<std::string>& names, motion_planning::StoredMotionPlan& plan, QString& error) {
+            const auto& snapshot = m_freeformTrajPlanDataSource->snapshot();
+            if(!snapshot.hasTrajectory()) {
+                error = QStringLiteral("Generate a trajectory in Freeform Trajectory Planning first.");
+                return false;
+            }
+            robot_qt_viewer::PlanningDataSnapshot world;
+            return robot_qt_viewer::planningDataToWorld(snapshot, m_documentContext.document(), world, &error) &&
+                robot_qt_viewer::PlanningTrajectoryTransfer::makeMotionPlan(world, robot.toStdString(), names, plan, error);
+        };
         composition.mainWindow = this;
         composition.detailsTitle = uiText("action.robotRunDetails");
         composition.showStatus = [this](const QString& message, int timeoutMs) {

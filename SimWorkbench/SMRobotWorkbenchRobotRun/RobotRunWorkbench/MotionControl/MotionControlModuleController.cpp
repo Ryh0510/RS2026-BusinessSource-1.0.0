@@ -6,11 +6,20 @@
 #include "RobotQtViewerDocumentContext.h"
 #include "RobotQtViewerDocumentController.h"
 #include "RobotQtViewerViewportPorts.h"
+#include "UserCoordinateFrame.h"
 
 #include <SimulationProject/ProjectDocument.h>
 #include <SimulationProject/ProjectDocumentService.h>
 #include <RobotRuntime/RobotRunService.h>
 #include <MotionPlanningCore/MotionPlanning.h>
+#include <ProjectMotionPlanning/TrajectoryInverseKinematics.h>
+#include <SimulationProject/RuntimePaths.h>
+#include <QThreadPool>
+#include <QRunnable>
+#include <chrono>
+#include <future>
+#include <stdexcept>
+#include <ProjectMotionPlanning/FanucProgramSampling.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -88,6 +97,50 @@ namespace robot_qt_viewer
             this, &MotionControlModuleController::handleCollisionMonitoringChanged);
         connect(&m_widget, &MotionControlWidget::collisionGeometryVisibilityChanged,
             this, &MotionControlModuleController::handleCollisionGeometryVisibilityChanged);
+        connect(&m_widget, &MotionControlWidget::freeformTrajectoryRequested,
+            this, [this] { importFreeformTrajectory(true); });
+        connect(&m_widget, &MotionControlWidget::referencePathVisibilityChanged, this, [this](bool visible) {
+            m_showReferencePath = visible;
+            updateTrajectoryPreview();
+        });
+        connect(&m_widget, &MotionControlWidget::trajectoryImportRequested,
+            this, &MotionControlModuleController::importTrajectoryFile);
+        connect(&m_widget, &MotionControlWidget::trajectoryExportRequested,
+            this, &MotionControlModuleController::exportTrajectoryFile);
+        connect(&m_widget, &MotionControlWidget::placementSearchRequested,
+            this, &MotionControlModuleController::findTrajectoryPlacement);
+        connect(&m_widget, &MotionControlWidget::trajectoryOptimizationRequested,
+            this, &MotionControlModuleController::optimizeTrajectory);
+        connect(&m_widget, &MotionControlWidget::coordinatedExampleRequested,
+            this, &MotionControlModuleController::addCoordinatedExample);
+        connect(&m_widget, &MotionControlWidget::cylinderRasterRequested,
+            this, &MotionControlModuleController::prepareCylinderRaster);
+        m_playbackTimer.setTimerType(Qt::PreciseTimer);
+        connect(&m_widget, &MotionControlWidget::tcpTraceVisibilityChanged, this, [this](bool visible) {
+            m_tcpTraceVisible = visible;
+            updateTcpTrace();
+        });
+        connect(&m_widget, &MotionControlWidget::trajectorySelectionChanged, this, [this] {
+            clearCylinderVisuals();
+            cancelPreparation();
+            if(m_playbackTimer.isActive()) {
+                m_playbackTimer.stop();
+                m_runService.pauseTrajectory();
+            }
+            if(auto* view = m_context.motionPlanningViewport(); m_workbenchActive && view) {
+                view->clearEndEffectorTrace();
+            }
+            updateTrajectoryStatus();
+            updateTrajectoryPreview();
+        });
+        connect(&m_widget, &MotionControlWidget::trajectorySamplingChanged, this, [this] {
+            cancelPreparation();
+            m_playbackTimer.stop();
+            m_runService.stopTrajectory();
+            m_trajectoryNeedsReload = true;
+            m_widget.setTrajectoryStatus(tr("Load the selected trajectory to apply playback settings."));
+        });
+        connect(&m_playbackTimer, &QTimer::timeout, this, &MotionControlModuleController::tickTrajectory);
         connect(&m_widget, &MotionControlWidget::trajectoryLoadRequested,
             this, &MotionControlModuleController::loadTrajectory);
         connect(&m_widget, &MotionControlWidget::trajectoryStartRequested,
@@ -151,7 +204,14 @@ namespace robot_qt_viewer
             return;
         }
         m_workbenchActive = active;
+        if(!active) {
+            clearCylinderVisuals();
+            cancelPreparation();
+            m_playbackTimer.stop();
+        }
         m_collisionResultsRefreshTimer.invalidate();
+        updateTcpTrace();
+        updateTrajectoryPreview();
     }
 
     bool MotionControlModuleController::isWorkbenchActive() const
@@ -161,6 +221,9 @@ namespace robot_qt_viewer
 
     void MotionControlModuleController::clearRuntime()
     {
+        cancelPreparation();
+        m_playbackTimer.stop();
+        m_runService.stopTrajectory();
         stopAllAutoMotion();
         m_robotMovableJoints.clear();
         m_robotMovableJointTypes.clear();
@@ -185,7 +248,17 @@ namespace robot_qt_viewer
 
     void MotionControlModuleController::selectRobot(const QString& robotId)
     {
-        m_selectedRobotId = m_robotMovableJoints.contains(robotId) ? robotId : QString();
+        const QString nextRobotId = m_robotMovableJoints.contains(robotId) ? robotId : QString();
+        if(nextRobotId != m_selectedRobotId) {
+            clearCylinderVisuals();
+            cancelPreparation();
+            if(m_playbackTimer.isActive()) {
+                m_playbackTimer.stop();
+                m_runService.pauseTrajectory();
+            }
+        }
+        m_selectedRobotId = nextRobotId;
+        if(m_workbenchActive) updateTcpTrace();
         m_updating = true;
         m_widget.setRobotId(m_selectedRobotId);
         m_widget.setJoints(
@@ -224,6 +297,7 @@ namespace robot_qt_viewer
 
         m_widget.setMotionActionsEnabled(hasJoints);
         m_updating = false;
+        updateCylinderVisuals();
     }
 
     void MotionControlModuleController::refreshCollisionMonitor()
@@ -274,6 +348,7 @@ namespace robot_qt_viewer
         }
         m_widget.setTrajectories(items);
         updateTrajectoryStatus();
+        if(m_workbenchActive) updateTrajectoryPreview();
     }
 
     void MotionControlModuleController::handleRobotStateUpdated()
@@ -300,11 +375,18 @@ namespace robot_qt_viewer
             refreshCollisionMonitor();
             break;
         case RobotQtViewerEventKind::ProjectDocumentChanged:
+            cancelPreparation();
             refreshTrajectories();
             refreshCollisionMonitor();
             break;
-        case RobotQtViewerEventKind::CollisionChanged:
         case RobotQtViewerEventKind::ViewportReloaded:
+            clearCylinderVisuals();
+            cancelPreparation();
+            updateTcpTrace();
+            updateTrajectoryPreview();
+            refreshCollisionMonitor();
+            break;
+        case RobotQtViewerEventKind::CollisionChanged:
             refreshCollisionMonitor();
             break;
         default:
@@ -320,35 +402,239 @@ namespace robot_qt_viewer
         selectRobot(robotId);
     }
 
+    std::optional<motion_planning::StoredMotionPlan> MotionControlModuleController::selectedPlan(const QString& id) const
+    {
+        for(auto& plan : motion_planning::MotionPlanningProjectStore::plans(m_context.document())) {
+            if(plan.id == id.toStdString() && plan.robotId == m_selectedRobotId.toStdString()) {
+                return std::move(plan);
+            }
+        }
+        return std::nullopt;
+    }
+
+    void MotionControlModuleController::updateTrajectoryPreview()
+    {
+        auto* view = m_context.motionPlanningViewport();
+        if(!view) return;
+        const QString overlayId = QStringLiteral("robotRunReferencePath");
+        if(!m_workbenchActive || !m_showReferencePath) {
+            view->clearTrajectoryControlPointOverlay(overlayId);
+            return;
+        }
+        const auto plan = selectedPlan(m_widget.currentTrajectoryId());
+        if(!plan || plan->cartesianControlPoints.empty()) {
+            view->clearTrajectoryControlPointOverlay(overlayId);
+            return;
+        }
+        std::vector<simulation_project::TransformDesc> points;
+        points.reserve(plan->cartesianControlPoints.points.size());
+        for(const auto& point : plan->cartesianControlPoints.points) points.push_back(coordinatePose(point.tcpPose));
+        view->setTrajectoryControlPointOverlay(overlayId, points, true, false);
+        view->setTrajectoryControlPointLineVisible(true);
+    }
+
+    void MotionControlModuleController::updateTcpTrace()
+    {
+        if(auto* view = m_context.motionPlanningViewport()) {
+            view->setEndEffectorTraceVisible(m_selectedRobotId, m_workbenchActive && m_tcpTraceVisible);
+        }
+    }
+
+    void MotionControlModuleController::tickTrajectory()
+    {
+        if(!m_workbenchActive ||
+            m_runService.trajectorySnapshot().state != robotruntime::RobotRunExecutionState::Running) {
+            m_playbackTimer.stop();
+            return;
+        }
+        const double elapsed = 1e-9 * static_cast<double>(m_playbackClock.nsecsElapsed());
+        m_playbackClock.restart();
+        const auto result = m_runService.stepTrajectory(elapsed * m_widget.trajectoryPlaybackRate());
+        if(!result.success) {
+            m_playbackTimer.stop();
+            m_runService.pauseTrajectory();
+            m_widget.setTrajectoryStatus(QString::fromStdString(result.message));
+            return;
+        }
+        if(auto* view = m_context.motionPlanningViewport(); view && m_tcpTraceVisible) {
+            view->appendEndEffectorTraceSample();
+        }
+        updateRowsFromScene();
+        updateTrajectoryStatus();
+        m_context.documentController().publishRobotRuntimeChanged(QStringLiteral("robotRunPlayback"));
+    }
+
     void MotionControlModuleController::loadTrajectory(const QString& trajectoryId)
     {
         if(trajectoryId.isEmpty()) {
             return;
         }
-        const std::vector<motion_planning::StoredMotionPlan> plans =
-            motion_planning::MotionPlanningProjectStore::plans(m_context.document());
-        const auto planIt = std::find_if(
-            plans.begin(),
-            plans.end(),
-            [&](const motion_planning::StoredMotionPlan& plan) {
-                return plan.id == trajectoryId.toStdString();
-            });
-        if(planIt == plans.end()) {
+        const auto planIt = selectedPlan(trajectoryId);
+        if(!planIt) {
             emit statusMessageRequested(QStringLiteral("Motion plan was not found."), 4000);
             return;
         }
+        cancelPreparation();
+        if(m_playbackTimer.isActive()) {
+            m_playbackTimer.stop();
+            m_runService.pauseTrajectory();
+        }
+        if(planIt->trajectory.empty()) {
+            prepareCartesianTrajectory(*planIt);
+        } else {
+            loadJointTrajectory(*planIt);
+        }
+    }
+
+    void MotionControlModuleController::cancelPreparation()
+    {
+        if(m_preparation) {
+            m_preparation->store(true);
+            m_preparation.reset();
+        }
+    }
+
+    void MotionControlModuleController::prepareCartesianTrajectory(motion_planning::StoredMotionPlan plan)
+    {
+        const QStringList names = movableJoints(m_selectedRobotId);
+        const QStringList types = m_robotMovableJointTypes.value(m_selectedRobotId);
+        if(names.size() > 6) {
+            prepareCoordinatedTrajectory(std::move(plan));
+            return;
+        }
+        auto* view = m_context.motionPlanningViewport();
+        if(!view || names.size() != 6 || names.size() != types.size() ||
+            !std::all_of(types.begin(), types.end(), isRevoluteJointType) ||
+            plan.cartesianControlPoints.empty()) {
+            m_widget.setTrajectoryStatus(tr("Cartesian preparation requires a six-axis revolute robot and TCP poses."));
+            return;
+        }
+
+        motion_planning::CartesianIkOptions options;
+        options.robotId = plan.robotId;
+        for(const auto& name : names) {
+            const std::string jointName = name.toStdString();
+            double seed = 0;
+            if(!m_runService.jointValue(plan.robotId, jointName, seed)) {
+                m_widget.setTrajectoryStatus(tr("The robot's current joint configuration is unavailable."));
+                return;
+            }
+            options.jointNames.push_back(jointName);
+            options.seedJoints.push_back(seed);
+        }
+        auto fk = view->robotForwardKinematics(m_selectedRobotId, options.jointNames, true);
+        const auto projectPath = m_context.projectSession().path();
+        const auto basePath = projectPath.empty() ? simulation_project::RuntimePaths::applicationRoot() : projectPath.parent_path();
+        std::string error;
+        const auto& document = m_context.document();
+        if(!fk || !motion_planning::ProjectTrajectoryInverseKinematics::readRevoluteJointLimits(
+                document, basePath, plan.robotId, options.jointNames, options.lower, options.upper, error)) {
+            m_widget.setTrajectoryStatus(error.empty() ? tr("TCP kinematics are unavailable.") : QString::fromStdString(error));
+            return;
+        }
+
+        const int frameRate = m_widget.trajectoryFrameRate();
+        const bool blendCnt = m_widget.blendFanucCorners();
+        beginPreparation([document, plan = std::move(plan), options = std::move(options), fk = std::move(fk),
+            frameRate, blendCnt](const auto& cancelled) mutable {
+            options.worldForwardKinematics = [cancelled, fk](const std::vector<double>& q) {
+                if(cancelled->load()) throw std::runtime_error("Trajectory preparation cancelled.");
+                return fk(q);
+            };
+            plan.cartesianControlPoints = motion_planning::sampleFanucProgram(plan, frameRate, blendCnt,
+                [cancelled] { return cancelled->load(); });
+            return motion_planning::ProjectTrajectoryInverseKinematics::solveCartesianControlPoints(document, plan, options);
+        });
+    }
+
+    void MotionControlModuleController::beginPreparation(
+        std::function<motion_planning::CartesianIkResult(const std::shared_ptr<std::atomic_bool>&)> solve,
+        bool storeResult, std::function<void(const motion_planning::StoredMotionPlan&)> apply)
+    {
+        cancelPreparation();
+        const auto cancelled = std::make_shared<std::atomic_bool>(false);
+        m_preparation = cancelled;
+        using Result = motion_planning::CartesianIkResult;
+        auto task = std::make_shared<std::packaged_task<Result()>>(
+            [solve = std::move(solve), cancelled] { return solve(cancelled); });
+        auto future = std::make_shared<std::future<Result>>(task->get_future());
+        QThreadPool::globalInstance()->start(QRunnable::create([task] { (*task)(); }));
+        auto* watcher = new QTimer(this);
+        connect(watcher, &QTimer::timeout, this, [this, watcher, future, cancelled, storeResult, apply = std::move(apply)] {
+            if(cancelled->load()) {
+                watcher->deleteLater();
+                return;
+            }
+            if(future->wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+            watcher->deleteLater();
+            m_preparation.reset();
+            try {
+                const auto result = future->get();
+                if(!storeResult && !result.plan.id.empty() &&
+                    result.plan.id != m_widget.currentTrajectoryId().toStdString()) return;
+                if(result.success) {
+                    if(apply && !storeResult) {
+                        apply(result.plan);
+                        return;
+                    }
+                    if(storeResult) {
+                        const auto saved = m_context.documentController().mutateProject(
+                            QStringLiteral("robotRunSavePreparedTrajectory"), ProjectDirtyPolicy::UserEdit,
+                            [&result](simulation_project::ProjectDocumentService& service, bool& changed, std::string& error) {
+                                changed = motion_planning::MotionPlanningProjectStore::upsertPlan(service.document(), result.plan, &error);
+                                return changed;
+                            });
+                        if(!saved.success) {
+                            m_widget.setTrajectoryStatus(saved.message);
+                            return;
+                        }
+                        refreshTrajectories();
+                        m_widget.selectTrajectory(QString::fromStdString(result.plan.id));
+                    }
+                    loadJointTrajectory(result.plan);
+                    if(apply && !m_trajectoryNeedsReload) apply(result.plan);
+                } else {
+                    m_widget.setTrajectoryStatus(result.diagnostics.empty() ? tr("Cartesian preparation failed.") :
+                        QString::fromStdString(result.diagnostics.front().message));
+                }
+            } catch(const std::exception& exception) {
+                m_widget.setTrajectoryStatus(QString::fromUtf8(exception.what()));
+            }
+        });
+        watcher->start(50);
+        m_widget.setTrajectoryStatus(tr("Preparing Cartesian trajectory..."));
+    }
+
+    void MotionControlModuleController::loadJointTrajectory(const motion_planning::StoredMotionPlan& plan)
+    {
         const robotruntime::RobotRunCommandResult result = m_runService.loadTrajectory(
-            planIt->robotId,
-            planIt->id,
-            planIt->jointNames,
-            planIt->trajectory);
+            plan.robotId, plan.id, plan.jointNames, plan.trajectory);
+        m_trajectoryNeedsReload = !result.success;
+        if(auto* view = m_context.motionPlanningViewport(); result.success && view && m_tcpTraceVisible) {
+            view->clearEndEffectorTrace();
+        }
         m_widget.setTrajectoryStatus(QString::fromStdString(result.message));
         emit statusMessageRequested(QString::fromStdString(result.message), result.success ? 3000 : 5000);
     }
 
     void MotionControlModuleController::startTrajectory()
     {
+        if(m_preparation) return;
+        const auto snapshot = m_runService.trajectorySnapshot();
+        if(m_trajectoryNeedsReload || snapshot.robotId != m_selectedRobotId.toStdString() ||
+            snapshot.trajectoryId != m_widget.currentTrajectoryId().toStdString()) {
+            m_widget.setTrajectoryStatus(tr("Load the selected trajectory before playback."));
+            return;
+        }
+        stopAllAutoMotion();
         const robotruntime::RobotRunCommandResult result = m_runService.startTrajectory();
+        if(result.success) {
+            if(auto* view = m_context.motionPlanningViewport(); view && m_tcpTraceVisible) {
+                view->appendEndEffectorTraceSample();
+            }
+            m_playbackClock.start();
+            m_playbackTimer.start(1000 / m_widget.trajectoryFrameRate());
+        }
         m_widget.setTrajectoryStatus(QString::fromStdString(result.message));
         emit statusMessageRequested(QString::fromStdString(result.message), result.success ? 3000 : 5000);
     }
@@ -356,12 +642,19 @@ namespace robot_qt_viewer
     void MotionControlModuleController::pauseTrajectory()
     {
         const robotruntime::RobotRunCommandResult result = m_runService.pauseTrajectory();
+        if(result.success) m_playbackTimer.stop();
         m_widget.setTrajectoryStatus(QString::fromStdString(result.message));
         emit statusMessageRequested(QString::fromStdString(result.message), result.success ? 3000 : 5000);
     }
 
     void MotionControlModuleController::stopTrajectory()
     {
+        if(m_preparation) {
+            cancelPreparation();
+            m_widget.setTrajectoryStatus(tr("Trajectory preparation cancelled."));
+            return;
+        }
+        m_playbackTimer.stop();
         const robotruntime::RobotRunCommandResult result = m_runService.stopTrajectory();
         m_widget.setTrajectoryStatus(QString::fromStdString(result.message));
         emit statusMessageRequested(QString::fromStdString(result.message), result.success ? 3000 : 5000);
@@ -372,6 +665,10 @@ namespace robot_qt_viewer
 
     void MotionControlModuleController::stepTrajectory()
     {
+        if(m_playbackTimer.isActive() || m_preparation || m_trajectoryNeedsReload) return;
+        const auto snapshot = m_runService.trajectorySnapshot();
+        if(snapshot.robotId != m_selectedRobotId.toStdString() ||
+            snapshot.trajectoryId != m_widget.currentTrajectoryId().toStdString()) return;
         const robotruntime::RobotRunCommandResult result = m_runService.stepTrajectory(0.1);
         m_widget.setTrajectoryStatus(QString::fromStdString(result.message));
         emit statusMessageRequested(QString::fromStdString(result.message), result.success ? 2000 : 5000);
@@ -404,6 +701,7 @@ namespace robot_qt_viewer
             return;
         }
 
+        if(m_playbackTimer.isActive()) pauseTrajectory();
         const bool revolute = isRevoluteJointType(jointType);
         const double internalValue = revolute ? toRadians(displayValue) : displayValue;
 

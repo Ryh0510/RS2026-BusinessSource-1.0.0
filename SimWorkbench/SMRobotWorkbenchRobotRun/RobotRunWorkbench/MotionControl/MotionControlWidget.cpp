@@ -199,6 +199,8 @@ MotionControlWidget::MotionControlWidget(QWidget* parent)
     m_trajectoryCombo = new QComboBox(this);
     robot_qt_viewer::configureInspectorEntityCombo(m_trajectoryCombo);
     trajectoryLayout->addWidget(m_trajectoryCombo, 0, 0, 1, 3);
+    connect(m_trajectoryCombo, qOverload<int>(&QComboBox::currentIndexChanged),
+        this, &MotionControlWidget::trajectorySelectionChanged);
     m_trajectoryLoadButton = new QPushButton("Load", this);
     m_trajectoryStartButton = new QPushButton("Start", this);
     m_trajectoryPauseButton = new QPushButton("Pause", this);
@@ -224,9 +226,72 @@ MotionControlWidget::MotionControlWidget(QWidget* parent)
     trajectoryLayout->addWidget(m_trajectoryPauseButton, 1, 2);
     trajectoryLayout->addWidget(m_trajectoryStopButton, 2, 0);
     trajectoryLayout->addWidget(m_trajectoryStepButton, 2, 1);
+    m_trajectoryImportButton = new QPushButton(tr("Import File"), this);
+    m_trajectoryExportButton = new QPushButton(tr("Export File"), this);
+    m_trajectoryImportButton->setObjectName(QStringLiteral("robotRunTrajectoryImport"));
+    m_trajectoryExportButton->setObjectName(QStringLiteral("robotRunTrajectoryExport"));
+    m_trajectoryImportButton->setEnabled(false);
+    m_trajectoryExportButton->setEnabled(false);
+    trajectoryLayout->addWidget(m_trajectoryImportButton, 3, 0);
+    trajectoryLayout->addWidget(m_trajectoryExportButton, 3, 1);
+    connect(m_trajectoryImportButton, &QPushButton::clicked, this, &MotionControlWidget::trajectoryImportRequested);
+    connect(m_trajectoryExportButton, &QPushButton::clicked, this, &MotionControlWidget::trajectoryExportRequested);
+    m_trajectoryPlaybackRate = new QDoubleSpinBox(this);
+    m_trajectoryPlaybackRate->setObjectName(QStringLiteral("robotRunPlaybackRate"));
+    m_trajectoryPlaybackRate->setRange(0.5, 100.0);
+    m_trajectoryPlaybackRate->setValue(1.0);
+    m_trajectoryPlaybackRate->setSingleStep(0.5);
+    m_trajectoryPlaybackRate->setSuffix(tr(" x"));
+    auto* playbackRateLabel = new QLabel(tr("Playback Rate"), this);
+    playbackRateLabel->setBuddy(m_trajectoryPlaybackRate);
+    trajectoryLayout->addWidget(playbackRateLabel, 4, 0);
+    trajectoryLayout->addWidget(m_trajectoryPlaybackRate, 4, 1, 1, 2);
+    m_trajectoryInterpolation = new QComboBox(this);
+    m_trajectoryInterpolation->setObjectName(QStringLiteral("robotRunInterpolationMode"));
+    m_trajectoryInterpolation->addItem(tr("FANUC Linear"), false);
+    m_trajectoryInterpolation->addItem(tr("FANUC CNT (simulation)"), true);
+    m_trajectoryInterpolation->setCurrentIndex(1);
+    trajectoryLayout->addWidget(m_trajectoryInterpolation, 5, 0, 1, 2);
+    m_trajectoryFrameRate = new QComboBox(this);
+    m_trajectoryFrameRate->setObjectName(QStringLiteral("robotRunFrameRate"));
+    m_trajectoryFrameRate->addItem(tr("30 fps"), 30);
+    m_trajectoryFrameRate->addItem(tr("60 fps"), 60);
+    trajectoryLayout->addWidget(m_trajectoryFrameRate, 5, 2);
+    for(auto* control : {m_trajectoryInterpolation, m_trajectoryFrameRate}) {
+        connect(control, qOverload<int>(&QComboBox::currentIndexChanged),
+            this, &MotionControlWidget::trajectorySamplingChanged);
+    }
     m_trajectoryStatus = new QLabel("No trajectory loaded", this);
     m_trajectoryStatus->setWordWrap(true);
-    trajectoryLayout->addWidget(m_trajectoryStatus, 3, 0, 1, 3);
+    trajectoryLayout->addWidget(m_trajectoryStatus, 6, 0, 1, 3);
+    auto* example = new QPushButton(tr("Add Panda and Turntable"), this);
+    auto* raster = new QPushButton(tr("Cylinder Raster"), this);
+    example->setObjectName(QStringLiteral("robotRunCoordinatedExample"));
+    raster->setObjectName(QStringLiteral("robotRunCylinderRaster"));
+    connect(example, &QPushButton::clicked, this, &MotionControlWidget::coordinatedExampleRequested);
+    connect(raster, &QPushButton::clicked, this, &MotionControlWidget::cylinderRasterRequested);
+    trajectoryLayout->addWidget(example, 7, 0, 1, 2);
+    trajectoryLayout->addWidget(raster, 7, 2);
+    auto* optimize = new QPushButton(tr("Optimize Trajectory"), this);
+    optimize->setObjectName(QStringLiteral("robotRunOptimizeTrajectory"));
+    connect(optimize, &QPushButton::clicked, this, &MotionControlWidget::trajectoryOptimizationRequested);
+    trajectoryLayout->addWidget(optimize, 8, 0, 1, 2);
+    auto* placement = new QPushButton(tr("Find Placement"), this);
+    placement->setObjectName(QStringLiteral("robotRunPlacementSearch"));
+    connect(placement, &QPushButton::clicked, this, &MotionControlWidget::placementSearchRequested);
+    trajectoryLayout->addWidget(placement, 8, 2);
+    auto* trace = new QCheckBox(tr("Show TCP Trace"), this);
+    trace->setObjectName(QStringLiteral("robotRunTcpTrace"));
+    connect(trace, &QCheckBox::toggled, this, &MotionControlWidget::tcpTraceVisibilityChanged);
+    trajectoryLayout->addWidget(trace, 9, 0);
+    auto* reference = new QCheckBox(tr("Show Reference Path"), this);
+    reference->setObjectName(QStringLiteral("robotRunReferencePath"));
+    connect(reference, &QCheckBox::toggled, this, &MotionControlWidget::referencePathVisibilityChanged);
+    trajectoryLayout->addWidget(reference, 9, 1, 1, 2);
+    auto* freeform = new QPushButton(tr("Use Curve Plan"), this);
+    freeform->setObjectName(QStringLiteral("robotRunUseFreeformPlan"));
+    connect(freeform, &QPushButton::clicked, this, &MotionControlWidget::freeformTrajectoryRequested);
+    trajectoryLayout->addWidget(freeform, 10, 0, 1, 3);
     motionLayout->addLayout(trajectoryLayout);
 
     connect(m_trajectoryLoadButton, &QPushButton::clicked, this, [this]() {
@@ -524,6 +589,8 @@ void MotionControlWidget::setTrajectories(const QVector<TrajectoryItem>& traject
     const bool available = m_trajectoryCombo->count() > 0;
     m_trajectoryCombo->setEnabled(available);
     m_trajectoryLoadButton->setEnabled(available);
+    m_trajectoryImportButton->setEnabled(!currentRobotId().isEmpty());
+    m_trajectoryExportButton->setEnabled(available && !currentRobotId().isEmpty());
 }
 
 QString MotionControlWidget::currentTrajectoryId() const
@@ -531,6 +598,29 @@ QString MotionControlWidget::currentTrajectoryId() const
     return m_trajectoryCombo != nullptr
         ? m_trajectoryCombo->currentData().toString()
         : QString();
+}
+
+void MotionControlWidget::selectTrajectory(const QString& id)
+{
+    const int index = m_trajectoryCombo->findData(id);
+    if(index >= 0) {
+        m_trajectoryCombo->setCurrentIndex(index);
+    }
+}
+
+double MotionControlWidget::trajectoryPlaybackRate() const
+{
+    return m_trajectoryPlaybackRate->value();
+}
+
+bool MotionControlWidget::blendFanucCorners() const
+{
+    return m_trajectoryInterpolation->currentData().toBool();
+}
+
+int MotionControlWidget::trajectoryFrameRate() const
+{
+    return m_trajectoryFrameRate->currentData().toInt();
 }
 
 void MotionControlWidget::setTrajectoryStatus(const QString& status)

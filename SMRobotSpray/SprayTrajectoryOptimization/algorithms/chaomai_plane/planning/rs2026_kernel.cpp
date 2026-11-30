@@ -1,5 +1,8 @@
 // CPU execution of RS2026 SpatialFilteredGaussianHistoryShader equations.
 // Geometry and thickness are in millimeters; time is in seconds.
+#include "NativeGaussianInfluence.h"
+#include <mutex>
+#include <stdexcept>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -67,6 +70,37 @@ struct Mesh {
 static double distanceEfficiency(double mm){double v=std::log(std::max(mm,1e-6)/106.8615)/.0839;return .9789+.1456*std::exp(-v*v);}
 static double angleEfficiency(double angle){return std::max(1e-6,(40.81414+.73808*angle-.000838598*angle*angle)*.01);}
 
+struct NativeRate {double value=0;bool active=false;};
+struct RateConstants {
+    const double* cfg;
+    double limitU,limitW,cp,sp,referenceProjection,referenceDistanceEfficiency,referenceAngleEfficiency,peakScale;
+    explicit RateConstants(const double* parameters):cfg(parameters) {
+        const double bound=std::sqrt(-2*std::log(cfg[15]))*std::max(cfg[4],cfg[5]);
+        limitU=std::tan(bound+std::abs(cfg[2]));limitW=std::tan(bound+std::abs(cfg[3]));
+        cp=std::cos(cfg[1]);sp=std::sin(cfg[1]);
+        referenceProjection=std::max(1e-6,std::sin(cfg[7]*3.14159265358979323846/180.));
+        referenceDistanceEfficiency=distanceEfficiency(cfg[6]);referenceAngleEfficiency=angleEfficiency(cfg[7]);
+        peakScale=cfg[0]*cfg[9]/std::max(cfg[8],1e-6);
+    }
+};
+static NativeRate geometricRate(const Mesh& mesh,V p,V n,const double* s,const RateConstants& constants) {
+    const double* cfg=constants.cfg;
+    const V delta=p-load(s);const double axial=dot(delta,load(s+3));if(axial<=.001)return {};
+    const double u=dot(delta,load(s+6)),w=dot(delta,load(s+9));
+    if(std::abs(u)>axial*constants.limitU || std::abs(w)>axial*constants.limitW)return {};
+    const double phi=std::atan2(u,std::max(axial,1e-6))-cfg[2],psi=std::atan2(w,std::max(axial,1e-6))-cfg[3];
+    const double cp=constants.cp,sp=constants.sp;
+    const double x=(cp*phi+sp*psi)/cfg[4],y=(-sp*phi+cp*psi)/cfg[5],pattern=std::exp(-.5*(x*x+y*y));
+    if(pattern<cfg[15])return {};
+    const double dist=norm(delta);const V ray=delta*(-1/std::max(dist,1e-6));
+    double incidence=dot(n,ray);if(cfg[19])incidence=std::abs(incidence);
+    if(incidence<=0 || (cfg[18]&&mesh.occluded(p,ray,dist,cfg[16])))return {};
+    const double angle=90-std::acos(std::clamp(incidence,-1.,1.))*180/3.14159265358979323846;
+    const double geometry=cfg[6]*cfg[6]/std::max(dist*dist,1e-12)*std::max(1e-6,incidence)/constants.referenceProjection;
+    const double peak=constants.peakScale*geometry*distanceEfficiency(dist)/constants.referenceDistanceEfficiency*angleEfficiency(angle)/constants.referenceAngleEfficiency;
+    return {peak*pattern,pattern>=cfg[14]};
+}
+
 // params: amplitude,rotation,phiOffset,psiOffset,sigmaPhi,sigmaPsi,referenceMm,
 // referenceAngle,referenceExposure,processScale,historyAmplitude,historyScale,
 // referenceHistory,coolingTime,activityThreshold,cutoff,shadowBias,history,bvh,flip.
@@ -74,7 +108,7 @@ extern "C" void predict_row(
     const double* triangles,int nt,const double* positions,const double* normals,int nv,
     const double* samples,int ns,const int* checkpoints,int nc,const double* cfg,
     double* tau,double* lastTime,float* output,int threads){
-    const Mesh mesh(triangles,nt);const double cp=std::cos(cfg[1]),sp=std::sin(cfg[1]);
+    const Mesh mesh(triangles,nt);const RateConstants constants(cfg);const double cp=std::cos(cfg[1]),sp=std::sin(cfg[1]);
     const double referenceProjection=std::max(1e-6,std::sin(cfg[7]*3.14159265358979323846/180.));
     const double refDistanceEfficiency=distanceEfficiency(cfg[6]),refAngleEfficiency=angleEfficiency(cfg[7]);
     const double peakScale=cfg[0]*cfg[9]/std::max(cfg[8],1e-6);
@@ -131,34 +165,15 @@ extern "C" void predict_row(
             while(checkpoint<nc&&checkpoints[checkpoint]<=first){output[checkpoint*nv+v]=0;checkpoint++;}
         }
         for(int j=first;j<stop;j++){
-            const double*s=samples+14*j;V delta=p-load(s),axis=load(s+3);double axial=fixedXY?rowAxial:dot(delta,axis);
-            if(axial>.001){
-                double u=dot(delta,load(s+6)),w=dot(delta,load(s+9));
-                if((fixedXY||std::abs(u)<=axial*limitU) && std::abs(w)<=axial*limitW){
-                    double phi=fixedXY?rowPhi:std::atan2(u,std::max(axial,1e-6))-cfg[2],psi=std::atan2(w,std::max(axial,1e-6))-cfg[3];
-                    double x=(cp*phi+sp*psi)/cfg[4],y=(-sp*phi+cp*psi)/cfg[5],pattern=std::exp(-.5*(x*x+y*y));
-                    if(pattern>=cfg[15]){
-                        double dist=norm(delta);V ray=delta*(-1/std::max(dist,1e-6));double incidence=dot(n,ray);if(cfg[19])incidence=std::abs(incidence);
-                        if(incidence>0&&(!cfg[18]||!mesh.occluded(p,ray,dist,cfg[16]))){
-                            double angle=90-std::acos(std::clamp(incidence,-1.,1.))*180/3.14159265358979323846;
-                            double geometry=cfg[6]*cfg[6]/std::max(dist*dist,1e-12)*std::max(1e-6,incidence)/referenceProjection;
-                            double peak=peakScale*geometry*distanceEfficiency(dist)/refDistanceEfficiency*angleEfficiency(angle)/refAngleEfficiency*std::max(1e-6,s[13]);
-                            double base=peak*pattern;
-                            if(base>0){
-                                double factor=1;
-                                if(cfg[17]){
-                                    // Reuse the exact same adjacent-sample exponential.
-                                    // A gap or a previous-pass state takes the general path.
-                                    t*=(j>0&&last==samples[14*(j-1)+12])?adjacentCooling[j]:
-                                        std::exp(-std::max(0.,s[12]-last)/coolingTime);
-                                    if(base>=cfg[14]*peak)t+=s[13];
-                                    factor=std::max(1.,1+cfg[10]*(std::exp(-t/historyScale)-historyReference));
-                                }
-                                accumulated+=base*factor;last=s[12];
-                            }
-                        }
-                    }
+            const double*s=samples+14*j;const auto rate=geometricRate(mesh,p,n,s,constants);
+            if(rate.value>0) {
+                const double dt=std::max(1e-6,s[13]);double factor=1;
+                if(cfg[17]) {
+                    t*=(j>0&&last==samples[14*(j-1)+12])?adjacentCooling[j]:std::exp(-std::max(0.,s[12]-last)/coolingTime);
+                    if(rate.active)t+=s[13];
+                    factor=std::max(1.,1+cfg[10]*(std::exp(-t/historyScale)-historyReference));
                 }
+                accumulated+=rate.value*dt*factor;last=s[12];
             }
             while(checkpoint<nc&&checkpoints[checkpoint]==j+1){output[checkpoint*nv+v]=float(accumulated);checkpoint++;}
         }while(checkpoint<nc){output[checkpoint*nv+v]=float(accumulated);checkpoint++;}tau[v]=t;lastTime[v]=last;
@@ -179,4 +194,31 @@ extern "C" void predict_row(
 
 extern "C" void occlusion_test(const double* triangles,int nt,const double* origins,const double* directions,const double* lengths,int count,unsigned char* result){
     Mesh mesh(triangles,nt);for(int i=0;i<count;i++)result[i]=mesh.occluded(load(origins+3*i),load(directions+3*i),lengths[i],.01);
+}
+
+namespace native_gaussian {
+Influences buildInfluences(const double* triangles,int nt,const double* positions,const double* normals,int nv,
+    const double* samples,int ns,const double* cfg,int threads,const std::atomic_bool& cancelled,
+    const std::function<void(int,int)>& progress) {
+    const Mesh mesh(triangles,nt);const RateConstants constants(cfg);Influences result(nv);std::atomic<int> next{0},done{0};std::atomic_bool failed{false};std::mutex report;std::exception_ptr failure;
+    auto worker=[&]() {
+        try {for(;;) {
+            const int vertex=next.fetch_add(1);if(vertex>=nv || cancelled.load() || failed.load())break;
+            const V p=load(positions+3*vertex),nn=load(normals+3*vertex);const V n=nn*(1/std::max(norm(nn),1e-12));
+            auto& row=result[vertex];
+            for(int j=0;j<ns;++j) {
+                if(j%2048==0&&cancelled.load())return;
+                const auto rate=geometricRate(mesh,p,n,samples+14*j,constants);
+                if(rate.value>0)row.push_back({j,rate.value,rate.active});
+            }
+            const int complete=++done;if(progress && (complete%128==0||complete==nv)) {
+                std::lock_guard<std::mutex> lock(report);progress(complete,nv);
+            }
+        }} catch(...) {std::lock_guard<std::mutex> lock(report);if(!failure)failure=std::current_exception();failed=true;}
+    };
+    std::vector<std::thread> pool;for(int i=1;i<std::clamp(threads,1,16);++i)pool.emplace_back(worker);
+    worker();for(auto& thread:pool)thread.join();
+    if(failure)std::rethrow_exception(failure);
+    if(cancelled.load())throw std::runtime_error("Cancelled.");return result;
+}
 }

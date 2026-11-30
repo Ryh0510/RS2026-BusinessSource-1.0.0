@@ -10,12 +10,14 @@ class QComboBox;
 class QDoubleSpinBox;
 class QSpinBox;
 class QLabel;
+class QGroupBox;
 class QLineEdit;
 class QStackedWidget;
 
 namespace smrobot::workbench::freeform
 {
     class RegionalParameterPanel;
+    class FreeformTrajPlanParameterPanel;
     enum class FreeformTrajPlanExportFormat
     {
         Paq,
@@ -54,6 +56,7 @@ namespace smrobot::workbench::freeform
         explicit FreeformTrajPlanWorkflowPanel(QWidget* parent = nullptr);
         void setModelPath(const QString& path);
         void setStatus(const QString& message, bool success);
+        void arrangeWith(FreeformTrajPlanParameterPanel& parameters);
         void setPlanningMethod(spray_freeform_traj_plan::PlanningMethod method);
 
     signals:
@@ -69,6 +72,11 @@ namespace smrobot::workbench::freeform
         QLineEdit* m_modelPath = nullptr;
         QLabel* m_status = nullptr;
         QStackedWidget* m_workflowStack = nullptr;
+        QGroupBox* m_slicingActions = nullptr;
+        QGroupBox* m_uvActions = nullptr;
+        QGroupBox* m_outputGroup = nullptr;
+        QGroupBox* m_clearGroup = nullptr;
+        bool m_arranged = false;
     };
 
     class FREEFORM_TRAJ_PLAN_WORKBENCH_API FreeformTrajPlanParameterPanel final : public QWidget
@@ -101,6 +109,9 @@ namespace smrobot::workbench::freeform
         void workflowActionRequested(spray_freeform_traj_plan::WorkflowAction action);
 
     private:
+        friend class FreeformTrajPlanWorkflowPanel;
+        QGroupBox* m_visibilityGroup = nullptr;
+        QGroupBox* m_tcpGroup = nullptr;
         RegionalParameterPanel* m_regionalPanel = nullptr;
         QDoubleSpinBox* m_trajectorySpacing = nullptr;
         QDoubleSpinBox* m_chordError = nullptr;

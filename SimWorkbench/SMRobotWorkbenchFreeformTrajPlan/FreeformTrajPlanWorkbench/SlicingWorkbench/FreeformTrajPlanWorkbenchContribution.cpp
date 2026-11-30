@@ -5,9 +5,27 @@
 #include "FreeformTrajPlanWorkbenchPanel.h"
 
 #include <QScrollArea>
+#include <QScrollBar>
 
 namespace robot_qt_viewer
 {
+    namespace
+    {
+        class FreeformPanelScrollArea final : public QScrollArea
+        {
+        public:
+            using QScrollArea::QScrollArea;
+            QSize sizeHint() const override
+            {
+                if(!widget()) return QScrollArea::sizeHint();
+                QSize size = widget()->sizeHint();
+                size.setWidth(widget()->minimumSizeHint().width() +
+                    verticalScrollBar()->sizeHint().width() + 2 * frameWidth());
+                return size;
+            }
+        };
+    }
+
     bool registerFreeformTrajPlanWorkbenchContribution(RobotQtViewerWorkbenchPackageRegistry& catalog)
     {
         const QString packageId = QStringLiteral("smrobot.workbench.freeform-trajectory-planning");
@@ -40,20 +58,21 @@ namespace robot_qt_viewer
                     !composition.installLeftPanel) {
                     return std::unique_ptr<RobotQtViewerWorkbenchRuntimeContribution>();
                 }
-                auto* workflowScrollArea = new QScrollArea();
+                auto* workflowScrollArea = new FreeformPanelScrollArea();
                 workflowScrollArea->setWidgetResizable(true);
                 workflowScrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
                 workflowScrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
 
                 auto* workflowPanel = new smrobot::workbench::freeform::FreeformTrajPlanWorkflowPanel();
                 workflowScrollArea->setWidget(workflowPanel);
-                auto* parameterScrollArea = new QScrollArea(panelParent);
+                auto* parameterScrollArea = new FreeformPanelScrollArea(panelParent);
                 parameterScrollArea->setWidgetResizable(true);
                 parameterScrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
                 parameterScrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
 
                 auto* parameterPanel = new smrobot::workbench::freeform::FreeformTrajPlanParameterPanel();
                 parameterScrollArea->setWidget(parameterPanel);
+                workflowPanel->arrangeWith(*parameterPanel);
 
                 auto* controller = new smrobot::workbench::freeform::FreeformTrajPlanWorkbenchController(
                     *workflowPanel,

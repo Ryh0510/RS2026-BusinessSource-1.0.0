@@ -39,7 +39,9 @@ namespace robot_qt_viewer
         QWidget* inputs = nullptr;
         QLineEdit *modelPath = nullptr, *trajectoryPath = nullptr;
         QLineEdit *outputPath = nullptr;
-        QComboBox *object = nullptr, *predictionModel = nullptr;
+        QComboBox *object = nullptr, *predictionModel = nullptr, *sprayAxis = nullptr, *feedAxis = nullptr;
+        QDoubleSpinBox *minimumSpeed = nullptr, *maximumSpeed = nullptr, *neighborRatio = nullptr, *maximumCv = nullptr, *maximumSpread = nullptr;
+        QLabel *inputHint = nullptr, *predictionHint = nullptr;
         QCheckBox *shareCoating = nullptr, *useHistory = nullptr, *useBvh = nullptr, *autoFlip = nullptr;
         QDoubleSpinBox *tolerance = nullptr, *target = nullptr, *timeStep = nullptr;
         QPushButton *optimize = nullptr, *compare = nullptr, *cancel = nullptr, *openOutput = nullptr;

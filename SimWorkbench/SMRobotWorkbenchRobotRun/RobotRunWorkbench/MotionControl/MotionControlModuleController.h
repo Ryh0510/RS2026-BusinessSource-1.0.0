@@ -9,6 +9,12 @@
 #include <QHash>
 #include <QString>
 #include <QStringList>
+#include <QTimer>
+#include <optional>
+#include <atomic>
+#include <memory>
+#include <MotionPlanningCore/MotionPlanning.h>
+#include <functional>
 
 class MotionControlWidget;
 class CollisionResultsWidget;
@@ -16,6 +22,12 @@ class CollisionResultsWidget;
 namespace robotruntime
 {
     class IRobotRunService;
+}
+
+namespace motion_planning
+{
+    struct CartesianIkResult;
+    struct CylinderRasterSettings;
 }
 
 namespace robot_qt_viewer
@@ -49,6 +61,10 @@ namespace robot_qt_viewer
         void selectRobot(const QString& robotId);
         void updateRowsFromScene();
         void refreshCollisionMonitor();
+        using FreeformPlanProvider = std::function<bool(const QString&, const std::vector<std::string>&,
+            motion_planning::StoredMotionPlan&, QString&)>;
+        void setFreeformPlanProvider(FreeformPlanProvider provider);
+        void selectFreeformTrajectory() override;
         void refreshTrajectories();
         void handleRobotStateUpdated();
         void handleEvent(const RobotQtViewerEvent& event);
@@ -76,6 +92,28 @@ namespace robot_qt_viewer
         void handleCollisionDetectorSelectionChanged(const QString& detectorId);
         void handleCollisionMonitoringChanged(bool enabled);
         void handleCollisionGeometryVisibilityChanged(bool visible);
+        std::optional<motion_planning::StoredMotionPlan> selectedPlan(const QString& id) const;
+        void importFreeformTrajectory(bool prepare);
+        void importTrajectoryFile();
+        void exportTrajectoryFile();
+        void tickTrajectory();
+        void updateTcpTrace();
+        void updateTrajectoryPreview();
+        void findTrajectoryPlacement();
+        void optimizeTrajectory();
+        void addCoordinatedExample();
+        void prepareCylinderRaster();
+        struct CylinderVisuals;
+        void updateCylinderVisuals();
+        void clearCylinderVisuals();
+        void prepareCoordinatedTrajectory(motion_planning::StoredMotionPlan plan,
+            const motion_planning::CylinderRasterSettings* cylinder = nullptr);
+        void beginPreparation(std::function<motion_planning::CartesianIkResult(
+            const std::shared_ptr<std::atomic_bool>&)> solve, bool storeResult = false,
+            std::function<void(const motion_planning::StoredMotionPlan&)> apply = {});
+        void prepareCartesianTrajectory(motion_planning::StoredMotionPlan plan);
+        void loadJointTrajectory(const motion_planning::StoredMotionPlan& plan);
+        void cancelPreparation();
         void loadTrajectory(const QString& trajectoryId);
         void startTrajectory();
         void pauseTrajectory();
@@ -97,6 +135,14 @@ namespace robot_qt_viewer
         QHash<QString, QStringList> m_robotMovableJointTypes;
         QHash<QString, AutoMotionState> m_autoMotionStates;
         QElapsedTimer m_collisionResultsRefreshTimer;
+        QElapsedTimer m_playbackClock;
+        QTimer m_playbackTimer;
+        std::shared_ptr<std::atomic_bool> m_preparation;
+        std::shared_ptr<CylinderVisuals> m_cylinderVisuals;
+        FreeformPlanProvider m_freeformPlanProvider;
+        bool m_showReferencePath = false;
+        bool m_tcpTraceVisible = false;
+        bool m_trajectoryNeedsReload = false;
         bool m_workbenchActive = false;
         bool m_updating = false;
     };

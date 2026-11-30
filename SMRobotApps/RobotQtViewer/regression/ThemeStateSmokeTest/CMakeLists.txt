@@ -32,12 +32,16 @@ target_link_libraries(${TEST_TARGET_NAME}
         ProjectAssemblyEditors
         SMRobotApps::RobotViewerCore
         RobotRunMotionControl
+        SMRobotMotionPlanning::ProjectMotionPlanning
+        SMRobotCore::RobotRuntime
 )
 if(WIN32)
     target_link_libraries(${TEST_TARGET_NAME} PRIVATE dwmapi)
 endif()
 
 target_compile_features(${TEST_TARGET_NAME} PRIVATE cxx_std_17)
+target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
+    ROBOT_RUN_PANDA_FIXTURE="${PROJECT_SOURCE_DIR}/data/robot/franka_panda_turntable/panda_with_turntable_stl.urdf")
 set_target_properties(${TEST_TARGET_NAME} PROPERTIES
     AUTORCC ON
     FOLDER "Regression/SMRobotApps/RobotQtViewer"

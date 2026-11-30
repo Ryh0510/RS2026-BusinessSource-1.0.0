@@ -5,8 +5,13 @@
 #include "RobotViewport.h"
 #include <QPointer>
 #include <QLabel>
+#include <QVariant>
 
 #include <SimulationProject/ProjectAttachmentCommands.h>
+#include <ProjectMotionPlanning/TrajectoryInverseKinematics.h>
+#include <algorithm>
+#include <cmath>
+#include <memory>
 
 namespace
 {
@@ -1212,13 +1217,27 @@ namespace robot_qt_viewer
         view->setMinimumSize(300, 320);
         // Keep actual robot/tool/workpiece meshes; decorative ground can occlude a close camera.
         view->setEnvironmentPreset(ProjectSceneEnvironmentPreset::None);
-        auto inspectionDocument = m_viewport.runtimeDocumentSnapshot();
-        if(jointNames.empty()) {
-            // A TCP-only sample does not imply a robot configuration. The tool
-            // remains visible and follows the measured full TCP pose in the inspection scene.
-            for(auto& robot : inspectionDocument.robots) if(robot.id == robotId.toStdString()) robot.visible = false;
+        auto document = std::make_shared<const simulation_project::ProjectDocument>(m_viewport.runtimeDocumentSnapshot());
+        motion_planning::CartesianIkOptions model;
+        model.robotId = robotId.toStdString();
+        model.jointNames = jointNames;
+        const auto robot = std::find_if(document->robots.begin(), document->robots.end(),
+            [&](const auto& item) { return item.id == model.robotId; });
+        if(robot != document->robots.end()) {
+            if(model.jointNames.empty()) for(const auto& joint : robot->initialJoints) model.jointNames.push_back(joint.jointName);
+            for(const auto& name : model.jointNames) {
+                const auto joint = std::find_if(robot->initialJoints.begin(), robot->initialJoints.end(),
+                    [&](const auto& item) { return item.jointName == name; });
+                model.seedJoints.push_back(joint == robot->initialJoints.end() ? 0. : joint->value);
+            }
         }
-        view->loadProjectDocument(inspectionDocument, m_viewport.projectBasePath());
+        model.worldForwardKinematics = m_viewport.robotForwardKinematics(robotId, model.jointNames, true);
+        model.maxIterations = 128; model.stepSize = 1.; model.damping = .001; model.tolerance = 1.e-7;
+        std::string limitsError;
+        const bool canSolve = model.jointNames.size() == 6 && model.worldForwardKinematics &&
+            motion_planning::ProjectTrajectoryInverseKinematics::readRevoluteJointLimits(
+                *document, m_viewport.projectBasePath(), model.robotId, model.jointNames, model.lower, model.upper, limitsError);
+        view->loadProjectDocument(*document, m_viewport.projectBasePath());
         QObject::connect(view, &RobotViewport::environmentSceneReady, view, [view, trajectory]() {
             view->setTrajectoryControlPointOverlay(QStringLiteral("spray_inspection"), trajectory, false, false);
             view->setCollisionQueriesEnabled(false);
@@ -1230,19 +1249,52 @@ namespace robot_qt_viewer
         metrics->move(8,8);
         const QPointer<RobotViewport> guarded(view);
         SprayInspectionView out; out.widget = view;
-        out.select = [guarded, metrics, robotId, jointNames](const SprayMeasurementResult& value, const std::vector<double>& joints) {
+        out.select = [guarded, metrics, robotId, document, model, canSolve,
+                      previousPose=Eigen::Isometry3d::Identity(), previousAvailable=false,
+                      previousJoints=std::vector<double>{}](const SprayMeasurementResult& value, const std::vector<double>& joints) mutable {
             if(!guarded) return;
+            const auto matchesPose = [&](const std::vector<double>& q) {
+                if(!model.worldForwardKinematics || q.empty() || q.size() != model.jointNames.size() ||
+                    !std::all_of(q.begin(), q.end(), [](double x) { return std::isfinite(x); })) return false;
+                const auto pose = model.worldForwardKinematics(q);
+                return pose.matrix().allFinite() && (!value.tcpPoseAvailable ||
+                    (pose.matrix()-value.tcpPose.matrix()).norm() < 1.e-5);
+            };
+            auto displayJoints = joints;
+            bool jointPose = matchesPose(displayJoints);
+            bool solved = false;
+            if(!jointPose && canSolve && value.poseValid && value.tcpPoseAvailable) {
+                if(previousAvailable && previousPose.matrix().isApprox(value.tcpPose.matrix(), 1.e-12)) {
+                    displayJoints = previousJoints;
+                } else {
+                    motion_planning::StoredMotionPlan point;
+                    point.robotId = model.robotId; point.jointNames = model.jointNames;
+                    robottrajectory::TimedCartesianPoint target; target.tcpPose = value.tcpPose;
+                    point.cartesianControlPoints.points.push_back(target);
+                    const auto result = motion_planning::ProjectTrajectoryInverseKinematics::solveCartesianControlPoints(*document, point, model);
+                    displayJoints = result.success && !result.plan.trajectory.empty()
+                        ? result.plan.trajectory.points.front().q : std::vector<double>{};
+                    previousPose = value.tcpPose; previousAvailable = true; previousJoints = displayJoints;
+                }
+                jointPose = matchesPose(displayJoints); solved = jointPose;
+            }
+            if(jointPose) model.seedJoints = displayJoints;
+            else displayJoints.clear();
             ProjectScene::SprayMeasurement geometry;
             geometry.valid=value.valid; geometry.poseValid=value.poseValid;
             geometry.tcpPosition=value.tcpPosition; geometry.sprayDirection=value.sprayDirection;
             geometry.hitPosition=value.hitPosition; geometry.surfaceNormal=value.surfaceNormal;
             geometry.distanceMeters=value.distanceMeters; geometry.angleDegrees=value.angleDegrees;
             geometry.tcpPoseAvailable=value.tcpPoseAvailable; geometry.tcpPose=value.tcpPose;
-            guarded->setSprayInspectionSample(robotId, jointNames, joints, geometry);
-            metrics->setText(value.valid
+            guarded->setSprayInspectionSample(robotId, jointPose ? model.jointNames : std::vector<std::string>{}, displayJoints, geometry);
+            guarded->setProperty("sprayInspectionPoseMode", jointPose ? (solved ? "ik" : "joints") : (value.poseValid ? "tcp-only" : "empty"));
+            QString text = value.valid
                 ? QStringLiteral("TCP -> hit: %1 mm\nIncidence: %2 deg").arg(value.distanceMeters*1000.,0,'f',3).arg(value.angleDegrees,0,'f',3)
-                : QStringLiteral("No surface intersection"));
-            metrics->adjustSize(); metrics->raise();
+                : QStringLiteral("No surface intersection");
+            if(value.poseValid) text += jointPose
+                ? QStringLiteral("\n机器人与工具同步")
+                : QStringLiteral("\n无可用关节解，仅显示喷枪位姿");
+            metrics->setText(text); metrics->adjustSize(); metrics->raise();
         };
         out.focus = [guarded]() { if(guarded) guarded->focusSprayInspection(); };
         return out;
