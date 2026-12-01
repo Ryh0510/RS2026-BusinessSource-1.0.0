@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <atomic>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -121,7 +122,17 @@ namespace spraythickness
         // This makes STL triangle winding independent while preserving spray
         // position, direction, footprint and occlusion tests.
         bool autoFlipBackFacingNormals{ true };
+        spraytrajectory::TrajectoryKinematicMode kinematicMode{
+            spraytrajectory::TrajectoryKinematicMode::IdealLinear };
+        spraytrajectory::FanucKinematicProfile fanucProfile{
+            spraytrajectory::FanucKinematicProfile::default10kgGunAcc100() };
+        Eigen::Vector3d nozzleExitOffsetLocal = Eigen::Vector3d::Zero();
+        spraytrajectory::FanucCntV2Options cntV2;
     };
+
+    std::vector<spraytrajectory::SprayTrajectorySample> makeThicknessTrajectorySamples(
+        const spraytrajectory::SprayTrajectory& trajectory,
+        const ThicknessPredictionOptions& options);
 
     struct ThicknessPredictionResult
     {
@@ -144,6 +155,23 @@ namespace spraythickness
         double referenceAngleDegrees{ 90.0 };
         double referenceExposureSeconds{ 4.0 };
     };
+
+    struct OptimalTrackSpacingResult
+    {
+        double sigmaPerpMeters;
+        double optimalSpacingMeters;
+        double ripplePercent;
+        double overlapRatio;
+    };
+
+    // Nine equal-exposure tracks on a locally flat surface with normal nozzle
+    // orientation. On curved surfaces, pass the minimum local standoff.
+    // Returns nullopt for invalid inputs or when no spacing meets the ripple limit.
+    std::optional<OptimalTrackSpacingResult> computeOptimalTrackSpacingMeters(
+        double sprayDistanceMeters,
+        double maxAllowedRippleRatio = 0.01,
+        bool crossTrackAlongPsi = true,
+        const PaperGaussianParameters& dep = {});
 
     struct HeatHistoryParameters
     {

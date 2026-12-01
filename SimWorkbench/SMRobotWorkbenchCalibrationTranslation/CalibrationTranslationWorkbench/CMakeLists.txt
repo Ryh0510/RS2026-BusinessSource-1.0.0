@@ -33,3 +33,5 @@ set_target_properties(${TARGET_NAME} PROPERTIES
 if(MSVC)
  target_compile_options(${TARGET_NAME} PRIVATE /utf-8)
 endif()
+
+target_link_libraries(${TARGET_NAME} PRIVATE SMRobotMotionPlanning::ProjectMotionPlanning)

@@ -6,12 +6,14 @@
 #include <SprayThicknessPrediction/AlgorithmReproduction.h>
 #include <SprayThicknessPrediction/ThicknessPrediction.h>
 #include <SprayTrajectoryCore/SprayTrajectory.h>
+#include <SprayTrajectoryOptimization/SprayTrajectoryOptimization.h>
 #include <VisualizationSDK/SurfaceScalarOverlay.h>
 
 #include <QString>
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace robot_qt_viewer
@@ -20,7 +22,8 @@ namespace robot_qt_viewer
     {
         Prediction = 0,
         Simulation = 1,
-        Reproduction = 2
+        Reproduction = 2,
+        SpeedOptimization = 3
     };
 
     struct CoatingAnalysisModelInfo
@@ -52,14 +55,22 @@ namespace robot_qt_viewer
     struct CoatingAnalysisSession
     {
         QString objectId;
+        bool useRefinedMesh = false;
         QString modelName;
         QString sourcePath;
         QString trajectoryName;
         QString trajectoryPath;
+        Eigen::Isometry3d trajectoryFileFromWorld = Eigen::Isometry3d::Identity();
         CoatingAnalysisModelInfo modelInfo;
         CoatingAnalysisTrajectoryInfo trajectoryInfo;
         spraytrajectory::SprayTrajectory trajectory;
+        spraytrajectory::SprayTrajectory originalTrajectory;
+        bool hasOriginalTrajectory = false;
+        sprayoptimization::PassSpeedOptimizationResult speedOptimization;
+        double optimizationReferenceSpeed = 0.0;
+        bool hasSpeedOptimizationResult = false;
         std::vector<spraytrajectory::SprayPathPoint> waypoints;
+        std::vector<std::optional<Eigen::Vector3d>> surfaceTargets;
         PaintingAnalysisMeshBinding binding;
         std::shared_ptr<assetcore::ModelDesc> predictionDisplayModel;
         spraythickness::ThicknessPredictionResult prediction;
@@ -72,6 +83,7 @@ namespace robot_qt_viewer
         bool showModel = true;
         bool showTrajectory = true;
         bool showSprayPoints = true;
+        bool showTcpPoints = true;
         bool showThickness = false;
         bool thicknessPickEnabled = false;
         bool showRelativeError = false;
@@ -102,15 +114,23 @@ namespace robot_qt_viewer
             const bool preservedShowModel = showModel;
             const bool preservedShowTrajectory = showTrajectory;
             const bool preservedShowSprayPoints = showSprayPoints;
+            const bool preservedShowTcpPoints = showTcpPoints;
             objectId.clear();
+            useRefinedMesh = false;
             modelName.clear();
             sourcePath.clear();
             trajectoryName.clear();
             trajectoryPath.clear();
+            trajectoryFileFromWorld.setIdentity();
             modelInfo = CoatingAnalysisModelInfo();
             trajectoryInfo = CoatingAnalysisTrajectoryInfo();
             trajectory = spraytrajectory::SprayTrajectory();
+            originalTrajectory = spraytrajectory::SprayTrajectory();
+            hasOriginalTrajectory = false;
+            speedOptimization = sprayoptimization::PassSpeedOptimizationResult();
+            hasSpeedOptimizationResult = false;
             waypoints.clear();
+            surfaceTargets.clear();
             clearResult();
             manualThicknessRange = false;
             minimumDisplayThicknessMeters = 0.0;
@@ -118,6 +138,7 @@ namespace robot_qt_viewer
             showModel = preservedShowModel;
             showTrajectory = preservedShowTrajectory;
             showSprayPoints = preservedShowSprayPoints;
+            showTcpPoints = preservedShowTcpPoints;
         }
     };
 }

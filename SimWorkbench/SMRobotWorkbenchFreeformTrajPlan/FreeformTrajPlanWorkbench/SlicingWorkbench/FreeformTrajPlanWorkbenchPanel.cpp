@@ -1,3 +1,5 @@
+#include <QSignalBlocker>
+#include <SprayThicknessPrediction/ThicknessPrediction.h>
 #include "FreeformTrajPlanWorkbenchPanel.h"
 #include "RegionalWorkbench/RegionalParameterPanel.h"
 
@@ -22,6 +24,7 @@
 
 namespace
 {
+    constexpr int importModelRole = Qt::UserRole + 1;
     class PanelDoubleSpinBox final : public QDoubleSpinBox
     {
     public:
@@ -95,6 +98,15 @@ namespace smrobot::workbench::freeform
 
         auto* importGroup = new QGroupBox(QStringLiteral("模型数据"), this);
         auto* importLayout = new QVBoxLayout(importGroup);
+        m_projectModels = new QComboBox(importGroup);
+        m_projectModels->setObjectName(QStringLiteral("freeformProjectModels"));
+        importLayout->addWidget(m_projectModels);
+        setProjectModels({}, {});
+        connect(m_projectModels, qOverload<int>(&QComboBox::activated), this, [this](int index) {
+            const auto id = m_projectModels->itemData(index).toString();
+            if(!id.isEmpty() && !m_projectModels->itemData(index, importModelRole).toBool())
+                emit projectModelRequested(id);
+        });
         m_modelPath = new QLineEdit(importGroup);
         m_modelPath->setReadOnly(true);
         m_modelPath->setPlaceholderText(QStringLiteral("选择曲面模型文件..."));
@@ -317,6 +329,18 @@ namespace smrobot::workbench::freeform
         slicingLayout->setContentsMargins(0, 0, 0, 0);
         auto* slicingGroup = new QGroupBox(QStringLiteral("切片规划参数"), slicingPage);
         auto* slicingForm = new QFormLayout(slicingGroup);
+        auto* calculateSpacing = new QPushButton(tr("一键计算最优道间距"), slicingGroup);
+        calculateSpacing->setObjectName(QStringLiteral("freeformCalculateTrackSpacing"));
+        auto* rippleTolerance = new QComboBox(slicingGroup);
+        rippleTolerance->setObjectName(QStringLiteral("freeformTrackRippleTolerance"));
+        rippleTolerance->addItem(tr("0.2% 极致均匀"), 0.002);
+        rippleTolerance->addItem(tr("1.0% 推荐"), 0.01);
+        rippleTolerance->addItem(tr("3.0% 效率优先"), 0.03);
+        rippleTolerance->setCurrentIndex(1);
+        auto* spacingStatus = new QLabel(slicingGroup);
+        spacingStatus->setWordWrap(true);
+        spacingStatus->setObjectName(QStringLiteral("freeformTrackSpacingStatus"));
+        spacingStatus->hide();
         m_trajectorySpacing = makeSpinBox(slicingGroup, 1.0, 0.001);
         m_trajectorySpacing->setToolTip(QStringLiteral("单层轮廓的弧长取点间距；轨迹数量为 0 时计算公共点数，各层点数相同。"));
         m_chordError = makeSpinBox(slicingGroup, 5.0, 0.001, QString());
@@ -324,18 +348,40 @@ namespace smrobot::workbench::freeform
         m_minimumSpacing = makeSpinBox(slicingGroup, 50.0, 0.001);
         m_minimumSpacing->setToolTip(QStringLiteral("非双边界模式：沿 Z 的切片间距；切片层数为正数时不使用此步距。"));
         m_largeEndOffset = makeSpinBox(slicingGroup, 0.0, 0.0);
+        m_largeEndOffset->setObjectName(QStringLiteral("freeformLargeEndOffset"));
         m_smallEndOffset = makeSpinBox(slicingGroup, 0.0, 0.0);
+        m_smallEndOffset->setObjectName(QStringLiteral("freeformSmallEndOffset"));
         m_sprayDistance = makeSpinBox(slicingGroup, 1.0, -100000.0);
+        m_sprayDistance->setObjectName(QStringLiteral("freeformSprayDistance"));
         m_sprayDistance->setToolTip(QStringLiteral(
             "有符号的法向偏移距离：负值相对于正值向相反一侧偏移，绝对值为偏移距离（mm）。"));
         m_speed = makeSpinBox(slicingGroup, 0.0, 0.0, QStringLiteral(" mm/s"));
         m_trajectoryCount = new QSpinBox(slicingGroup);
+        m_trajectoryCount->setObjectName(QStringLiteral("freeformTrajectoryCount"));
         m_trajectoryCount->setRange(0, 100000);
         m_trajectoryCount->setToolTip(QStringLiteral("0 按轨迹间距计算各层公共点数；正数覆盖间距，指定每层点数（至少 2，支持奇偶数）。"));
         m_maxSliceCount = new QSpinBox(slicingGroup);
+        m_maxSliceCount->setObjectName(QStringLiteral("freeformSliceCount"));
         m_maxSliceCount->setRange(0, 100000);
         m_maxSliceCount->setToolTip(QStringLiteral("非双边界模式：0 按切片层间距计算 Z 向切片层数；正数指定层数并覆盖步距，1 层位于高度中点。双边界模式保持原切片层数限制。"));
         slicingForm->addRow(QStringLiteral("轨迹间距"), m_trajectorySpacing);
+        slicingForm->addRow(tr("允许波纹率"), rippleTolerance);
+        slicingForm->addRow(calculateSpacing);
+        slicingForm->addRow(spacingStatus);
+        connect(calculateSpacing, &QPushButton::clicked, this, [this, rippleTolerance, spacingStatus] {
+            const double distanceMm = std::abs(m_sprayDistance->value());
+            const auto result = spraythickness::computeOptimalTrackSpacingMeters(
+                distanceMm * .001, rippleTolerance->currentData().toDouble(), true);
+            const double spacingMm = result ? std::floor(result->optimalSpacingMeters * 1.e6) * .001 : 0.;
+            if(spacingMm < m_trajectorySpacing->minimum()) {
+                spacingStatus->setText(tr("当前喷距及波纹率下没有可用的道间距。"));
+                spacingStatus->show();
+                return;
+            }
+            m_trajectorySpacing->setValue(spacingMm);
+            spacingStatus->setText(tr("道间距 %1 mm；按九道等速、垂直喷涂计算。").arg(spacingMm, 0, 'f', 3));
+            spacingStatus->show();
+        });
         slicingForm->addRow(QStringLiteral("弦误差容差"), m_chordError);
         slicingForm->addRow(QStringLiteral("切片层间距"), m_minimumSpacing);
         slicingForm->addRow(QStringLiteral("大端偏置"), m_largeEndOffset);
@@ -354,6 +400,7 @@ namespace smrobot::workbench::freeform
         slicesVisible->setObjectName(QStringLiteral("freeformSlicesVisible"));
         auto* trajectoriesVisible = new QCheckBox(QStringLiteral("显示轨迹"), visibilityGroup);
         auto* connectionsVisible = new QCheckBox(QStringLiteral("显示连线"), visibilityGroup);
+        m_connectionsVisible = connectionsVisible;
         connectionsVisible->setObjectName(QStringLiteral("freeformConnectionsVisible"));
         auto* referenceLinesVisible = new QCheckBox(QStringLiteral("显示参考线"), visibilityGroup);
         referenceLinesVisible->setObjectName(QStringLiteral("freeformReferenceLinesVisible"));
@@ -575,5 +622,36 @@ namespace smrobot::workbench::freeform
             slices->setText(section?QStringLiteral("显示截面"):QStringLiteral("显示切片"));
         if(auto* reference=m_visibilityGroup->findChild<QCheckBox*>(QStringLiteral("freeformReferenceLinesVisible")))
             reference->setVisible(!section);
+    }
+
+    void FreeformTrajPlanWorkflowPanel::setProjectModels(
+        const QVector<QPair<QString, QString>>& workpieces, const QString& selected)
+    {
+        const QSignalBlocker blocker(m_projectModels);
+        m_projectModels->clear();
+        m_projectModels->setPlaceholderText(workpieces.isEmpty() ? QStringLiteral("暂无工件，展开加载")
+                                                                : QStringLiteral("选择或加载工件"));
+        for(const auto& item : workpieces) {
+            m_projectModels->addItem(item.second, item.first);
+            m_projectModels->setItemData(m_projectModels->count() - 1, item.first, Qt::ToolTipRole);
+        }
+        m_selectedProjectModelIndex = m_projectModels->findData(selected);
+        if(!workpieces.isEmpty()) m_projectModels->insertSeparator(m_projectModels->count());
+        m_projectModels->addItem(QStringLiteral("加载模型…"));
+        m_projectModels->setItemData(m_projectModels->count() - 1, true, importModelRole);
+        m_projectModels->setCurrentIndex(m_selectedProjectModelIndex);
+    }
+
+    void FreeformTrajPlanParameterPanel::publishParameters()
+    {
+        emit parametersChanged(m_trajectorySpacing->value(), m_chordError->value(),
+            m_minimumSpacing->value(), m_largeEndOffset->value(), m_smallEndOffset->value(),
+            m_sprayDistance->value(), m_speed->value(), m_trajectoryCount->value(),
+            m_maxSliceCount->value());
+    }
+
+    void FreeformTrajPlanParameterPanel::setConnectionsVisible(bool visible)
+    {
+        m_connectionsVisible->setChecked(visible);
     }
 }

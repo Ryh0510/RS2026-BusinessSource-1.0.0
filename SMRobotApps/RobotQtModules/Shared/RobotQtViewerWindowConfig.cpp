@@ -145,6 +145,7 @@ namespace robot_qt_viewer
             RobotQtViewerDockArea::Left,
             {
                 makeSubscription(QStringLiteral("sceneExplorer"), RobotQtViewerEventKind::ProjectDocumentChanged),
+                makeSubscription(QStringLiteral("sceneExplorer"), RobotQtViewerEventKind::ProjectViewChanged),
                 makeSubscription(QStringLiteral("sceneExplorer"), RobotQtViewerEventKind::ViewportReloaded),
                 makeSubscription(QStringLiteral("sceneExplorer"), RobotQtViewerEventKind::RobotRuntimeChanged),
                 makeSubscription(QStringLiteral("sceneExplorer"), RobotQtViewerEventKind::AttachmentChanged),

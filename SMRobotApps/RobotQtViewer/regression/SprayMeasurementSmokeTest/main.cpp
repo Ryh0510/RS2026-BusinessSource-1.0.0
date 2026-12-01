@@ -905,13 +905,14 @@ namespace
         index->setValue(5);
         require(info->text().contains("#19"), "Dialog owns an immutable snapshot independent of caller lifetime");
         application.processEvents();
-        const QPointF click(72, 75);
+        // Select inside the rendered chart rather than the reserved axis-label margin.
+        const QPointF click(distanceCurve->width()*.5, distanceCurve->height()*.5);
         QMouseEvent press(QEvent::MouseButtonPress, click, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(distanceCurve, &press);
-        require(index->value() == 1 && info->text().contains("#11"), "Distance chart click synchronizes selection and inspector");
+        require(index->value() == 3 && info->text().contains("#15"), "Distance chart click synchronizes the middle no-hit sample and inspector");
         QKeyEvent right(QEvent::KeyPress, Qt::Key_Right, Qt::NoModifier);
         QApplication::sendEvent(angleCurve, &right);
-        require(index->value() == 2 && info->text().contains("#13"), "Angle chart keyboard navigation shares selection");
+        require(index->value() == 4 && info->text().contains("#17"), "Angle chart keyboard navigation shares selection");
         for(const auto& size : { QSize(1160, 760), QSize(820, 650) }) {
             dialog->resize(size);
             application.processEvents();

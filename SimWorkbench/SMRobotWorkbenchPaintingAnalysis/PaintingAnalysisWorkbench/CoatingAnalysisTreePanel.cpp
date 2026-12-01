@@ -23,6 +23,9 @@ namespace robot_qt_viewer
         m_treeView->setUniformRowHeights(true);
         m_treeView->setContextMenuPolicy(Qt::CustomContextMenu);
         m_treeView->expandToDepth(0);
+        connect(m_model, &QAbstractItemModel::modelReset, m_treeView, [this] {
+            m_treeView->expandToDepth(0);
+        });
         layout->addWidget(m_treeView);
 
         connect(m_treeView, &QTreeView::customContextMenuRequested,
@@ -39,6 +42,7 @@ namespace robot_qt_viewer
     void CoatingAnalysisTreePanel::applyTreeView(const CoatingAnalysisTreeView& view)
     {
         m_model->setTrajectory(view.trajectoryName, view.trajectoryInfo);
+        m_model->setProjectTrajectories(view.projectTrajectories, view.projectTrajectoryId);
         m_model->setWorkpieces(view.workpieces, view.selectedWorkpieceId);
         m_model->setModelVisibility(view.modelVisibility);
         m_model->setThickness(view.hasThickness, view.thicknessMetrics);
@@ -61,6 +65,13 @@ namespace robot_qt_viewer
         QMenu menu(this);
         QAction* action = nullptr;
         switch(kind) {
+        case CoatingAnalysisNodeKind::ProjectTrajectory: {
+            const auto id = m_model->projectTrajectoryId(index);
+            if(id.isEmpty()) return;
+            action = menu.addAction(coatingAnalysisTranslate(m_languageCode, QStringLiteral("Enable This Trajectory")));
+            connect(action, &QAction::triggered, this, [this, id] { emit projectTrajectoryEnabled(id); });
+            break;
+        }
         case CoatingAnalysisNodeKind::Waypoint: {
             const int waypointIndex = m_model->waypointIndex(index);
             action = menu.addAction(coatingAnalysisTranslate(
@@ -84,8 +95,14 @@ namespace robot_qt_viewer
             });
             action = menu.addAction(coatingAnalysisTranslate(
                 m_languageCode, QStringLiteral("Show / Hide Model")));
+            action->setEnabled(m_model->canToggleModelVisibility(objectId));
             connect(action, &QAction::triggered, this, [this, objectId]() {
                 emit modelVisibilityToggleRequested(objectId);
+            });
+            action = menu.addAction(coatingAnalysisTranslate(
+                m_languageCode, QStringLiteral("Export Model...")));
+            connect(action, &QAction::triggered, this, [this, objectId]() {
+                emit modelExportRequested(objectId);
             });
             break;
         }

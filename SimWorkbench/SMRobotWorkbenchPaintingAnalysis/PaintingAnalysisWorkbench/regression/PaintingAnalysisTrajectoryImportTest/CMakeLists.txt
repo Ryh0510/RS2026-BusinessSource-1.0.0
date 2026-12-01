@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.20)
+
+add_executable(PaintingAnalysisTrajectoryImportTest main.cpp)
+target_link_libraries(PaintingAnalysisTrajectoryImportTest PRIVATE
+    SMRobotWorkbenchPaintingAnalysis::PaintingAnalysisWorkbench SMRobotMotionPlanning::ProjectMotionPlanning)
+target_compile_features(PaintingAnalysisTrajectoryImportTest PRIVATE cxx_std_17)
+add_test(NAME PaintingAnalysisTrajectoryImportTest COMMAND $<TARGET_FILE:PaintingAnalysisTrajectoryImportTest>)
+
+add_executable(FreeformContinuousSprayTest FreeformContinuousSprayTest.cpp)
+target_link_libraries(FreeformContinuousSprayTest PRIVATE
+    SMRobotWorkbenchPaintingAnalysis::PaintingAnalysisWorkbench SMRobotPlatform::SimulationProject)
+add_test(NAME FreeformContinuousSprayTest COMMAND $<TARGET_FILE:FreeformContinuousSprayTest>)

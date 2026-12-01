@@ -124,7 +124,7 @@ namespace robot_qt_viewer
             preview.setActivePreviewRobotMount = true;
             preview.activePreviewRobotMountId = mountId;
             preview.setRobotMountFrameVisibility = true;
-            preview.selectedLinkFrameVisible = true;
+            preview.selectedLinkFrameVisible = m_host.m_widget.showLinkFrame();
             preview.mountFrameVisible = true;
             m_host.mutateViewportPreview(preview, QStringLiteral("focusRobotMountTask"));
             enterViewportFocus(robotId, mountLinkName);
@@ -209,7 +209,7 @@ namespace robot_qt_viewer
         preview.setActivePreviewRobotMount = true;
         preview.activePreviewRobotMountId = mountId;
         preview.setRobotMountFrameVisibility = true;
-        preview.selectedLinkFrameVisible = true;
+        preview.selectedLinkFrameVisible = m_host.m_widget.showLinkFrame();
         preview.mountFrameVisible = true;
         m_host.mutateViewportPreview(preview, QStringLiteral("createRobotMountForSelectedLink"));
         enterViewportFocus(selectedRobotId, selectedLinkName);
@@ -222,7 +222,7 @@ namespace robot_qt_viewer
         editorPreview.setActivePreviewRobotMount = true;
         editorPreview.activePreviewRobotMountId = mountId;
         editorPreview.setRobotMountFrameVisibility = true;
-        editorPreview.selectedLinkFrameVisible = true;
+        editorPreview.selectedLinkFrameVisible = m_host.m_widget.showLinkFrame();
         editorPreview.mountFrameVisible = true;
         m_host.mutateViewportPreview(
             editorPreview,
@@ -389,7 +389,7 @@ namespace robot_qt_viewer
             m_mode == ToolSetupMountFrameMode::Create ||
             m_mode == ToolSetupMountFrameMode::Edit;
         preview.setRobotMountFrameVisibility = true;
-        preview.selectedLinkFrameVisible = mountFrameTaskActive;
+        preview.selectedLinkFrameVisible = mountFrameTaskActive && visibility.link;
         preview.mountFrameVisible =
             mountFrameTaskActive || m_host.m_widget.showRobotMountFrame();
         m_host.mutateViewportPreview(preview, QStringLiteral("toolSetupFrameVisibility"));

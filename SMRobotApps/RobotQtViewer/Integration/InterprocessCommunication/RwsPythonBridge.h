@@ -9,6 +9,7 @@
 #include <SimulationProject/ProjectDocument.h>
 
 class RobotViewport;
+class RwsRemoteFeatureBridge;
 class QLockFile;
 class QJsonObject;
 class QTcpServer;
@@ -21,6 +22,7 @@ public:
     ~RwsPythonBridge() override;
     std::function<bool(const simulation_project::TransformDesc&,QString&)> setUserFrame;
     std::function<bool(QString&)> commitSceneChanges;
+    std::function<bool(QString&)> commitTrajectoryVisibility;
 
 private:
     static void write(const QString& path, const QJsonObject& object);
@@ -32,6 +34,7 @@ private:
     void poll() noexcept;
     QJsonObject handleMessage(const QByteArray& bytes);
     void startTcp();
+    std::unique_ptr<RwsRemoteFeatureBridge> remoteFeatures_;
     RobotViewport* viewport_;
     QString directory_;
     std::unique_ptr<QLockFile> lock_;

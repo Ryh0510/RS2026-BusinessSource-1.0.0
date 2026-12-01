@@ -14,6 +14,7 @@ namespace robot_qt_viewer
                 a.modelName != b.modelName || a.sceneScale != b.sceneScale ||
                 a.sprayAxis != b.sprayAxis || a.feedAxis != b.feedAxis ||
                 a.worldCoordinates != b.worldCoordinates || a.producer != b.producer ||
+                a.previewSegmentsConnected != b.previewSegmentsConnected ||
                 a.trajectory.name != b.trajectory.name ||
                 a.trajectory.segments.size() != b.trajectory.segments.size()) return false;
             for(std::size_t i = 0; i < a.trajectory.segments.size(); ++i) {

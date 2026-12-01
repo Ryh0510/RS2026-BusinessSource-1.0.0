@@ -9,6 +9,8 @@
 #include <QHash>
 #include <AssetCore/ModelDesc.h>
 #include <QStringList>
+#include <QJsonObject>
+#include <QJsonArray>
 
 #include <SimulationProject/ProjectDocument.h>
 #include <VisualizationSDK/CustomMesh.h>
@@ -51,6 +53,12 @@ namespace robot_qt_viewer
     {
     public:
         virtual ~IRobotQtViewerMotionPlanningViewportPort() = default;
+        virtual void setNativePlanningPresentation(bool) {}
+        virtual bool showProgramTrajectory(const QJsonObject&, QString& error) { error = "Trajectory preview unavailable"; return false; }
+        virtual bool previewProgramTrajectoryDirection(const QJsonObject&, QString&) { return false; }
+        // Live WORLD pose; follows a bound positioner even during playback.
+        virtual bool userCoordinateFrame(simulation_project::TransformDesc&) const { return false; }
+        virtual QJsonObject userCoordinateFrameState() const { return {}; }
         using RobotForwardKinematics = std::function<Eigen::Isometry3d(const std::vector<double>&)>;
         virtual RobotForwardKinematics robotForwardKinematics(const QString& robotId,
             const std::vector<std::string>& jointNames, bool includeTool) const = 0;
@@ -82,6 +90,9 @@ namespace robot_qt_viewer
             const QString& targetId, bool negativeZ) const
         { Q_UNUSED(tcp); Q_UNUSED(targetId); Q_UNUSED(negativeZ);
             return {false, 0., 0., QStringLiteral("TCP pose measurement unavailable")}; }
+        virtual QJsonObject endEffectorTraceState() const { return {}; }
+        virtual void appendEndEffectorTraceJointPath(const QString&,
+            const std::vector<std::string>&, const std::vector<std::vector<double>>&) {}
         virtual SprayMeasurementResult sprayMeasurement(const QString& robotId) const = 0;
         virtual SprayMeasurementResult sprayMeasurement(const QString& robotId, const QString& targetId) const
         {
@@ -100,6 +111,18 @@ namespace robot_qt_viewer
         { Q_UNUSED(trajectoryId); Q_UNUSED(surfacePoints); Q_UNUSED(surfaceVisible); Q_UNUSED(surfaceLineVisible); Q_UNUSED(offsetPoints); Q_UNUSED(offsetVisible); Q_UNUSED(offsetLineVisible); }
         virtual void setTrajectoryHighlightRange(int first, int last) { (void)first; (void)last; }
         virtual void clearTrajectoryControlPointOverlay(const QString& trajectoryId = QString()) = 0;
+        // Workbench-owned overlays stay transient and are released on workbench exit.
+        virtual void setCollisionSprayCenter(const Eigen::Vector3d&, bool) {}
+        virtual bool setWorkbenchTrajectoryPreview(const QJsonObject&, bool, QString& error) {
+            error = "Workbench trajectory preview unavailable";
+            return false;
+        }
+        virtual bool previewWorkbenchTcpAxis(const QString&, const QString&, QString& error) {
+            error = "TCP axis preview unavailable";
+            return false;
+        }
+        virtual void setTrajectoryKinematicsVisibility(bool, bool, bool) {}
+        virtual void setPredictedTrajectoryKinematics(const QJsonArray&) {}
     };
 
     struct RobotQtViewerViewportLoadResult
@@ -127,6 +150,11 @@ namespace robot_qt_viewer
         double frameZAxisZ = 1.0;
         bool sprayEnabled = false;
         bool startsNewSegment = false;
+        // Explicit coating target in world coordinates (meters).
+        bool hasTcpPoint = false;
+        double tcpPointX = 0.0;
+        double tcpPointY = 0.0;
+        double tcpPointZ = 0.0;
     };
 
     struct CoatingPredictionDebugTriangle
@@ -245,6 +273,9 @@ namespace robot_qt_viewer
         virtual bool commitSceneObjectTransform(
             const QString& objectId,
             const simulation_project::TransformDesc& transform) = 0;
+        // Commit both object poses and the trajectory frame metadata in one scene update.
+        virtual bool applyWorkpiecePlacementDocument(const simulation_project::ProjectDocument&) { return false; }
+        virtual bool applyTrajectoryMetadataDocument(const simulation_project::ProjectDocument& document) { return applyWorkpiecePlacementDocument(document); }
         virtual bool removeSceneObject(const QString& objectId) = 0;
         virtual bool previewObjectFrameTransform(
             const QString& objectId,
@@ -260,6 +291,8 @@ namespace robot_qt_viewer
             bool selectedLinkFrameVisible,
             bool mountFrameVisible) = 0;
         virtual void setPinnedRobotMountFrames(const QStringList& robotMountIds) = 0;
+        virtual bool mountedToolWorldTransform(const QString&,
+            simulation_project::TransformDesc&) const { return false; }
     };
 
     class IRobotQtViewerCollisionViewportPort
@@ -286,6 +319,8 @@ namespace robot_qt_viewer
             const std::filesystem::path& basePath) = 0;
         virtual void setCollisionGeometryVisible(bool visible) = 0;
         virtual bool collisionQueriesEnabled() const = 0;
+        virtual bool virtualBafflesVisible() const { return false; }
+        virtual void setVirtualBafflesVisible(bool visible) { Q_UNUSED(visible); }
         virtual bool setCollisionQueriesEnabled(bool enabled) = 0;
         virtual bool setActiveCollisionDetector(const QString& detectorId) = 0;
         virtual bool refreshCollisionDetectorNearest(const QString& detectorId) = 0;
@@ -342,6 +377,7 @@ namespace robot_qt_viewer
             const std::vector<simulation_project::CollisionElementOverrideDesc>& elements,
             bool useExistingCollisionInput,
             CollisionRuntimeProxyQualitySummary& summary) const = 0;
+        virtual void setActiveCollisionDetectorOnly(bool enabled) { Q_UNUSED(enabled); }
     };
 
     class IRobotQtViewerVisualizationViewportPort :
@@ -423,21 +459,25 @@ namespace robot_qt_viewer
             const std::vector<CoatingTrajectoryPreviewPoint>& points,
             bool visible,
             bool showTrajectoryLines = true,
-            bool showSprayPointFrames = true)
+            bool showSprayPointFrames = true,
+            bool showTcpPoints = false)
         {
             (void)points;
             (void)visible;
             (void)showTrajectoryLines;
             (void)showSprayPointFrames;
+            (void)showTcpPoints;
         }
         virtual bool setCoatingTrajectoryPreviewVisible(
             bool visible,
             bool showTrajectoryLines = true,
-            bool showSprayPointFrames = true)
+            bool showSprayPointFrames = true,
+            bool showTcpPoints = false)
         {
             (void)visible;
             (void)showTrajectoryLines;
             (void)showSprayPointFrames;
+            (void)showTcpPoints;
             return false;
         }
         virtual void setCoatingPredictionDebugState(
@@ -467,6 +507,8 @@ namespace robot_qt_viewer
         {
             (void)objectId;
         }
+        // Empty ID restores the project scene view.
+        virtual void setCoatingWorkpieceView(const QString&) {}
         virtual void setCoatingAnalysisView(bool active)
         {
             (void)active;

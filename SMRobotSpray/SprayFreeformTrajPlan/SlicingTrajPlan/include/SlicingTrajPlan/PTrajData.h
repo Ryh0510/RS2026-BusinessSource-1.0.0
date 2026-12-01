@@ -49,6 +49,13 @@ namespace ModelTrajPlan
         bool lowerTransitionFollowSprayDistance = true;
         double upperTransitionSprayDistance = 1.0;
         double lowerTransitionSprayDistance = 1.0;
+        // Optional signed boundary and layer stand-off overrides.
+        bool upperBoundaryFollowGlobalSprayDistance = true;
+        bool lowerBoundaryFollowGlobalSprayDistance = true;
+        double upperBoundarySprayDistance = 0.0;
+        double lowerBoundarySprayDistance = 0.0;
+        std::vector<double> layerSprayDistances;
+        std::vector<bool> layerSprayDistanceFollowGlobal;
         // 偏移参数
         double z1Offset = 0.0;            // 起始Z偏移（下边界偏移）
         double z2Offset = 0.0;            // 结束Z偏移（上边界偏移）
@@ -131,6 +138,7 @@ namespace ModelTrajPlan
     struct ToleranceLimitConfig {
         // ========== 搜索范围 ==========
         Eigen::Vector3d max_translation;  // mm, 每个轴的最大平移搜索范围, e.g. [50, 30, 10]
+        double spray_distance_adjustment_range = 50.0;
         Eigen::Vector3d max_rotation;     // rad, 每个轴的最大旋转搜索范围, e.g. [M_PI, M_PI/4, M_PI/3]
 
         // ========== 二分搜索停止条件 ==========

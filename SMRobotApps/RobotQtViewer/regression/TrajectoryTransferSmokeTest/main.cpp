@@ -1153,6 +1153,10 @@ namespace
         document.robots[0].sourcePath=(root/"data/robots/xyzr_spray_robot_demo/urdf/xyzr_spray_robot_demo.urdf").generic_u8string();
         document.robots[0].initialJoints.clear();document.robotMounts.clear();
         document.attachmentAssets.clear();document.mountedAttachments.clear();document.objects.clear();
+        simulation_project::SceneObjectDesc probe;probe.id="far_probe";probe.name="Far probe";
+        probe.sourcePath=(fixture.folder/"cube.stl").generic_u8string();
+        probe.visualScale=probe.collisionScale=.001;probe.transform.x=100.;
+        document.objects.push_back(probe);
         fixture.session.setDocument(document,fixture.folder/"xyzr.scene.json",false,false);
         check(fixture.documentViewport.loadProjectDocument(document,fixture.folder).success,"Actual XYZR meshes and four-axis viewport initialize");
         fixture.selection.selectRobotLink(QStringLiteral("fixture_robot"),QStringLiteral("spray_gun"));
@@ -1177,6 +1181,21 @@ namespace
         check(solved!=plans.end() && solved->trajectory.points.size()==8735,"Basic Planning IK button solves all 8735 XYZR targets");
         if(solved==plans.end() || solved->trajectory.points.size()!=8735)return;
         check(solved->jointNames==std::vector<std::string>{"x_joint","y_joint","z_joint","yaw_joint"},"Empty saved initial joints discover actual URDF joint names");
+        // Keep the 434-second source and its IK result. A separate preview copy
+        // exercises all 8735 points in this GUI test's bounded wall-clock budget.
+        auto previewPlan = *solved;
+        previewPlan.id = "xyzr_preview";
+        const double startTime = previewPlan.trajectory.points.front().time;
+        const double span = previewPlan.trajectory.points.back().time - startTime;
+        check(span > 0., "Original XYZR timestamps retain their positive duration");
+        for(auto& point : previewPlan.trajectory.points) point.time = (point.time-startTime)/span*1.5;
+        for(auto& point : previewPlan.cartesianControlPoints.points) point.time = (point.time-startTime)/span*1.5;
+        check(fixture.documents.mutateProject("xyzrPreview", ProjectDirtyPolicy::UserEdit,
+            [&](simulation_project::ProjectDocumentService& service, bool& changed, std::string& error) {
+                changed=MotionPlanningProjectStore::upsertPlan(service.document(),previewPlan,&error);return changed;
+            }).success, "Separate bounded preview preserves the source plan");
+        fixture.motion.trajectorySelectionChanged(QString::fromStdString(previewPlan.id));
+        chooseCollisionConditions(fixture,true,QStringLiteral("far_probe"));
         // Playback uses the controller's actual viewport and waits for presented frames.
         fixture.motion.sprayMeasurementEnabledChanged(false);
         fixture.motion.trajectoryPointsVisibilityChanged(false);
@@ -1302,6 +1321,25 @@ namespace
             check(hasRoot==(i<4 || i==7),"All IK agrees with single IK and original physical limits");
         }
         solve(legal,true);
+        // This case tests raw joint animation, not reachability of straight TCP
+        // connections between intentionally unrelated IK fixtures. Use a real
+        // robot-versus-workpiece detector, with a distant test workpiece.
+        check(fixture.documents.mutateProject("fanucJointPreview", ProjectDirtyPolicy::UserEdit,
+            [&](simulation_project::ProjectDocumentService& service, bool& changed, std::string& error) {
+                simulation_project::SceneObjectDesc target;target.id="far_probe";target.name="Far probe";
+                target.sourcePath=(fixture.folder/"cube.stl").generic_u8string();
+                target.visualScale=target.collisionScale=.001;target.transform.x=100.;
+                service.document().objects.push_back(target);
+                auto plans=MotionPlanningProjectStore::plans(service.document());
+                for(auto& plan:plans)if(plan.id=="fanuc_real") {
+                    plan.optimizationMetadata="{\"motion\":\"joint_linear\"}";
+                    changed=MotionPlanningProjectStore::upsertPlan(service.document(),plan,&error);return changed;
+                }
+                return false;
+            }).success, "Unbounded joint playback has explicit motion semantics and collision geometry");
+        check(fixture.documentViewport.loadProjectDocument(fixture.context.document(),root/"data").success,
+            "Joint playback detector uses the actual reloaded tool geometry");
+        chooseCollisionConditions(fixture,true,QStringLiteral("far_probe"));
         fixture.motion.sprayMeasurementEnabledChanged(false);
         fixture.motion.trajectoryPointsVisibilityChanged(false);
         fixture.motion.trajectoryOrientationsVisibilityChanged(false);

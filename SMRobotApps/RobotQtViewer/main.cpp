@@ -1,3 +1,5 @@
+#include <QTemporaryDir>
+#include <QSettings>
 #include "MainWindow.h"
 #include "RobotViewport.h"
 #include <InterprocessCommunication/RwsPythonBridge.h>
@@ -309,6 +311,13 @@ int main(int argc, char* argv[])
     QApplication app(argc, argv);
     QApplication::setOrganizationName("RS2026");
     QApplication::setApplicationName("RobotQtViewer");
+    std::unique_ptr<QTemporaryDir> profileSettings;
+    if(hasArgument(argc, argv, "--profile-isolated")) {
+        profileSettings = std::make_unique<QTemporaryDir>();
+        if(!profileSettings->isValid()) return 1;
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, profileSettings->path());
+    }
     QApplication::setWindowIcon(QIcon(QStringLiteral(":/RobotQtViewer/icons/app/robot_qt_viewer.png")));
     robot_qt_viewer::ThemeManager::applySaved(app);
     initializeLogging();
@@ -345,6 +354,11 @@ int main(int argc, char* argv[])
             QString::fromUtf8(argumentValue(argc, argv, "--language").c_str()));
         window.resize(1760, 920);
         window.setWindowIcon(QApplication::windowIcon());
+        if(hasArgument(argc, argv, "--profile-isolated")) {
+            window.setAttribute(Qt::WA_ShowWithoutActivating);
+            window.setAttribute(Qt::WA_TransparentForMouseEvents);
+            window.setWindowFlag(Qt::WindowDoesNotAcceptFocus, true);
+        }
         window.show();
         const auto sdkDirectory=argumentValue(argc,argv,"--rws-sdk-dir");
         if(!sdkDirectory.empty()) {
@@ -355,6 +369,7 @@ int main(int argc, char* argv[])
                 return window.setUserCoordinateFrame(pose,error);
             };
             bridge->commitSceneChanges=[&window](QString& error) {return window.commitSdkSceneChanges(error);};
+            bridge->commitTrajectoryVisibility=[&window](QString& error) {return window.commitTrajectoryVisibility(error);};
         }
 #ifdef Q_OS_WIN
         applyWindowsTaskbarIcon(window);
@@ -420,6 +435,15 @@ int main(int argc, char* argv[])
         if(!moveBaseReport.empty()) {
             startMoveBaseWindowProfile(window, QString::fromStdString(moveBaseReport));
         }
+
+        const auto coexistenceReport = argumentValue(argc, argv, "--profile-feature-coexistence");
+        if(!coexistenceReport.empty()) startFeatureCoexistenceWindowProfile(window, QString::fromUtf8(coexistenceReport.c_str()));
+        const auto nativeReport = argumentValue(argc, argv, "--profile-native-program");
+        if(!nativeReport.empty()) startProgramDemoWindowProfile(window, QString::fromUtf8(nativeReport.c_str()));
+        const auto handoffReport = argumentValue(argc, argv, "--profile-workbench-handoff");
+        if(!handoffReport.empty()) startWorkbenchHandoffWindowProfile(window, QString::fromUtf8(handoffReport.c_str()));
+        const auto visibilityReport = argumentValue(argc, argv, "--profile-trajectory-visibility");
+        if(!visibilityReport.empty()) startTrajectoryVisibilityWindowProfile(window, QString::fromUtf8(visibilityReport.c_str()));
 
         const auto playbackFile = argumentValue(argc, argv, "--profile-playback");
         if(!playbackFile.empty()) {

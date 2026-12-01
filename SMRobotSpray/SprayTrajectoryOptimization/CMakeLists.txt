@@ -6,7 +6,7 @@ cmake_minimum_required(VERSION 3.20)
 get_filename_component( TARGET_NAME ${CMAKE_CURRENT_SOURCE_DIR} NAME )
 message( STATUS "\n-------------  Config ${PACKAGE_NAME}::${TARGET_NAME}: ${CMAKE_CURRENT_SOURCE_DIR}  -------------" )
 
-file(GLOB SOURCES src/*.cpp     src/*.c     )
+file(GLOB SOURCES CONFIGURE_DEPENDS src/*.cpp src/*.c)
 file(GLOB HEADERS src/*.h       src/*.hpp   )
 file(GLOB INTERFACE_HEADERS include/${TARGET_NAME}/*.h include/${TARGET_NAME}/*.hpp )
 
@@ -33,6 +33,10 @@ set_target_properties( ${TARGET_NAME} PROPERTIES
     DEBUG_POSTFIX _shared_${CMAKE_DEBUG_POSTFIX}
     RELEASE_POSTFIX _shared_${CMAKE_RELEASE_POSTFIX}
 )
+
+if(BuildTests)
+    rs2026_add_test_unit(regression/PassSpeedOptimizationTest)
+endif()
 
 if( ExportPacakge${PACKAGE_NAME}_${TARGET_NAME} )
     function_InstallTarget(

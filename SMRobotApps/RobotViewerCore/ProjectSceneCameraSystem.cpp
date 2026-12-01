@@ -108,6 +108,35 @@ double ProjectSceneCameraSystem::Bounds::radius() const
     return valid ? std::max(0.5, (max - min).norm() * 0.5) : 2.0;
 }
 
+// Keep the orbit controller in the display frame and expose a world-space
+// view to rendering and picking. Geometry and analysis remain in world units.
+class ProjectSceneCameraSystem::ReferenceCamera final : public cameracore::ICamera
+{
+public:
+    explicit ReferenceCamera(cameracore::CameraPtr orbit) : m_orbit(std::move(orbit)) {}
+
+    Eigen::Matrix4f view() const override
+    {
+        return m_orbit->view() * worldFromReference.inverse().matrix();
+    }
+    Eigen::Matrix4f projection() const override { return m_orbit->projection(); }
+    Eigen::Vector3f position() const override { return worldFromReference * m_orbit->position(); }
+    void setAspect(float aspect) override { m_orbit->setAspect(aspect); }
+    void setUpAxis(cameracore::UpAxis axis) override { m_orbit->setUpAxis(axis); }
+    void lookAt(const Eigen::Vector3f& eye, const Eigen::Vector3f& target,
+        const Eigen::Vector3f& up) override
+    {
+        const Eigen::Isometry3f referenceFromWorld = worldFromReference.inverse();
+        m_orbit->lookAt(referenceFromWorld * eye, referenceFromWorld * target,
+            referenceFromWorld.linear() * up);
+    }
+
+    Eigen::Isometry3f worldFromReference = Eigen::Isometry3f::Identity();
+
+private:
+    cameracore::CameraPtr m_orbit;
+};
+
 bool ProjectSceneCameraSystem::initialize(scenecore::SceneGraph& graph)
 {
     auto camera = cameracore::CameraFactory::createOrbitCamera();
@@ -115,10 +144,14 @@ bool ProjectSceneCameraSystem::initialize(scenecore::SceneGraph& graph)
         return false;
     }
     camera->setUpAxis(cameracore::UpAxis::Z_UP);
-    m_mainCameraNode = std::make_shared<scenecore::CameraNode>(camera, "mainCameraNode");
+    m_referenceCamera = std::make_shared<ReferenceCamera>(camera);
+    if(m_worldFromReference) {
+        m_referenceCamera->worldFromReference = m_worldFromReference->cast<float>();
+    }
+    m_mainCameraNode = std::make_shared<scenecore::CameraNode>(m_referenceCamera, "mainCameraNode");
     graph.addNode(m_mainCameraNode);
     graph.registerNode(m_mainCameraNode);
-    m_controller = cameracore::CameraFactory::createOrbitController(m_mainCameraNode->camera());
+    m_controller = cameracore::CameraFactory::createOrbitController(camera);
     return m_controller != nullptr;
 }
 
@@ -218,37 +251,57 @@ void ProjectSceneCameraSystem::animateTo(const LookAtState& state, double durati
     m_animationActive = true;
 }
 
-void ProjectSceneCameraSystem::focusLocalBounds(const Bounds& bounds, const Eigen::Vector3d& viewDirection)
-{
-    if(!bounds.valid || !viewDirection.allFinite() || viewDirection.norm()<1e-9) return;
-    const double radius=std::max(.005,(bounds.max-bounds.min).norm()*.5);
-    double distance=radius/std::sin(45.*kPi/360.)*1.15;
-    if(m_mainCameraNode && m_mainCameraNode->camera()) {
-        const Eigen::Matrix4f projection=m_mainCameraNode->camera()->projection();
-        const double focal=std::max(std::abs(projection(0,0)),std::abs(projection(1,1)));
-        const double nearPlane=std::abs(projection(2,3)/(projection(2,2)-1.));
-        if(std::isfinite(focal)) distance=std::max(distance,radius*std::sqrt(1.+focal*focal)*1.15);
-        if(std::isfinite(nearPlane)) distance=std::max(distance,nearPlane+radius*1.2);
-    }
-    LookAtState state;
-    state.target=bounds.center().cast<float>();
-    const Eigen::Vector3f direction=viewDirection.normalized().cast<float>();
-    state.position=state.target+direction*static_cast<float>(distance);
-    state.up=std::abs(direction.z())<.95f ? Eigen::Vector3f::UnitZ() : Eigen::Vector3f::UnitY();
-    state.valid=true; m_animationActive=false; applyLookAt(state);
-}
-
 void ProjectSceneCameraSystem::setView(
     ProjectSceneCameraView view,
     const Bounds& bounds,
     bool animate)
 {
-    const LookAtState state = makeLookAtState(bounds, view, 1.10);
+    const LookAtState state = makeFramedLookAtState(bounds, view, 1.10);
     if(animate) {
         animateTo(state, 0.35);
     } else {
         applyLookAt(state);
     }
+}
+
+void ProjectSceneCameraSystem::setReferenceFrame(
+    const std::optional<Eigen::Isometry3d>& worldFromReference)
+{
+    if(!m_worldFromReference && !worldFromReference) {
+        return;
+    }
+    const bool entering = worldFromReference && !m_worldFromReference;
+    const bool leaving = !worldFromReference;
+    if(entering) {
+        m_savedSceneLookAt = m_lookAt;
+    }
+    m_worldFromReference = worldFromReference;
+    if(m_referenceCamera) {
+        m_referenceCamera->worldFromReference = worldFromReference
+            ? Eigen::Isometry3f(worldFromReference->cast<float>()) : Eigen::Isometry3f::Identity();
+        if(entering || leaving) {
+            m_animationActive = false;
+            applyLookAt(leaving && m_savedSceneLookAt.valid ? m_savedSceneLookAt : m_lookAt);
+        }
+    }
+}
+
+ProjectSceneCameraSystem::LookAtState ProjectSceneCameraSystem::makeFramedLookAtState(
+    const Bounds& bounds, ProjectSceneCameraView view, double distanceScale) const
+{
+    if(!m_worldFromReference) {
+        return makeLookAtState(bounds, view, distanceScale);
+    }
+    Bounds localBounds;
+    if(bounds.valid) {
+        localBounds.includeTransformedBounds(m_worldFromReference->inverse(), bounds.min, bounds.max);
+    }
+    auto state = makeLookAtState(localBounds, view, distanceScale);
+    const Eigen::Isometry3f frame = m_worldFromReference->cast<float>();
+    state.position = frame * state.position;
+    state.target = frame * state.target;
+    state.up = frame.linear() * state.up;
+    return state;
 }
 
 void ProjectSceneCameraSystem::updateAnimation(double timeSeconds)
@@ -510,4 +563,24 @@ bool ProjectSceneCameraSystem::renderMountedCamera(
         return false;
     }
     return true;
+}
+
+void ProjectSceneCameraSystem::focusLocalBounds(const Bounds& bounds, const Eigen::Vector3d& viewDirection)
+{
+    if(!bounds.valid || !viewDirection.allFinite() || viewDirection.norm()<1e-9) return;
+    const double radius=std::max(.005,(bounds.max-bounds.min).norm()*.5);
+    double distance=radius/std::sin(45.*kPi/360.)*1.15;
+    if(m_mainCameraNode && m_mainCameraNode->camera()) {
+        const Eigen::Matrix4f projection=m_mainCameraNode->camera()->projection();
+        const double focal=std::max(std::abs(projection(0,0)),std::abs(projection(1,1)));
+        const double nearPlane=std::abs(projection(2,3)/(projection(2,2)-1.));
+        if(std::isfinite(focal)) distance=std::max(distance,radius*std::sqrt(1.+focal*focal)*1.15);
+        if(std::isfinite(nearPlane)) distance=std::max(distance,nearPlane+radius*1.2);
+    }
+    LookAtState state;
+    state.target=bounds.center().cast<float>();
+    const Eigen::Vector3f direction=viewDirection.normalized().cast<float>();
+    state.position=state.target+direction*static_cast<float>(distance);
+    state.up=std::abs(direction.z())<.95f ? Eigen::Vector3f::UnitZ() : Eigen::Vector3f::UnitY();
+    state.valid=true; m_animationActive=false; applyLookAt(state);
 }

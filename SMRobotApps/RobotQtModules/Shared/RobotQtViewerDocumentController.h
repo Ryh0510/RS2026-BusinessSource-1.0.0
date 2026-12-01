@@ -65,7 +65,11 @@ namespace robot_qt_viewer
         ProjectMutationResult mutateProject(
             const QString& sourceId,
             ProjectDirtyPolicy dirtyPolicy,
-            const ProjectMutation& mutation);
+            const ProjectMutation& mutation,
+            simulation_project::ProjectChangeDomain domain = simulation_project::ProjectChangeDomain::Document);
+        ProjectMutationResult appendRunTrajectory(const QString& sourceId,
+            simulation_project::ProjectRevision expectedRevision,
+            const simulation_project::ProjectExtensionDesc& extension, bool selectForCoating = false);
         ProjectBindFramesMutationResult executeBindFrames(
             const QString& sourceId,
             const simulation_project::BindFramesRequest& request);

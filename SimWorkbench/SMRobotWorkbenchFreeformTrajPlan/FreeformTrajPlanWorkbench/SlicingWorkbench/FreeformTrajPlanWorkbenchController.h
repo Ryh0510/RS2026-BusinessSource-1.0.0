@@ -3,6 +3,7 @@
 #include <QObject>
 #include "FreeformTrajPlanWorkbenchExport.h"
 #include "PlanningDataSource.h"
+#include "FreeformWorkpiecePlacement.h"
 #include "FreeformTrajPlanWorkbenchPanel.h"
 #include "FreeformTrajPlanRenderer.h"
 #include <SlicingTrajPlan/BurTrajPlan.h>
@@ -35,11 +36,19 @@ namespace smrobot::workbench::freeform
             FreeformTrajPlanPreviewClearedCallback previewCleared,
             QObject* parent = nullptr);
         ~FreeformTrajPlanWorkbenchController() override;
+        bool activateWorkbench(QString& error);
+        bool deactivateWorkbench(bool restoreUserPlacement, QString& error,
+            robot_qt_viewer::FreeformTrajectoryHandoff handoff = robot_qt_viewer::FreeformTrajectoryHandoff::Retain);
         void handleEvent(const robot_qt_viewer::RobotQtViewerEvent& event);
     signals:
         void statusMessageRequested(const QString& message, int timeoutMs);
     private:
         void importModel(const QString& path);
+        void selectProjectModel(const QString& id);
+        void refreshProjectModels();
+        void adoptModel(const QString& id, const QString& path, double scale, ModelTrajPlan::GeneralData data);
+        void refreshModelVisibility();
+        void clearModelVisibility();
         void exportTrajectory(const QString& path, FreeformTrajPlanExportFormat format, double interpolationInterval);
         void setPlanningMethod(spray_freeform_traj_plan::PlanningMethod method);
         void generateSectionSweep();
@@ -97,6 +106,7 @@ namespace smrobot::workbench::freeform
         blade_region::Session m_regionalSession;
         std::atomic_bool m_regionalCancel{false};
         std::thread m_regionalThread;
+        bool m_workbenchActive = false;
         bool m_uvPlanning = false;
         bool m_sectionPlanning = false;
         section_sweep::Result m_sectionResult;

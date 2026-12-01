@@ -21,7 +21,9 @@ namespace robot_qt_viewer
         Models,
         Model,
         Thickness,
-        ThicknessInfo
+        ThicknessInfo,
+        ProjectTrajectories,
+        ProjectTrajectory
     };
 
     // Analysis tree backing the coating workbench left panel. Four top-level
@@ -36,6 +38,8 @@ namespace robot_qt_viewer
         explicit CoatingAnalysisTreeModel(QObject* parent = nullptr);
         void setLanguageCode(const QString& languageCode);
 
+        void setProjectTrajectories(const QVector<QPair<QString, QString>>& trajectories, const QString& activeId);
+        QString projectTrajectoryId(const QModelIndex& index) const;
         void setTrajectory(
             const QString& name,
             const CoatingAnalysisTrajectoryInfo& info);
@@ -53,6 +57,7 @@ namespace robot_qt_viewer
         CoatingAnalysisNodeKind nodeKind(const QModelIndex& index) const;
         int waypointIndex(const QModelIndex& index) const;
         QString workpieceId(const QModelIndex& index) const;
+        bool canToggleModelVisibility(const QString& modelId) const;
 
         // QAbstractItemModel
         QModelIndex index(int row, int column, const QModelIndex& parent) const override;
@@ -71,6 +76,7 @@ namespace robot_qt_viewer
             WaypointsRow,
             ModelsRow,
             ThicknessRow,
+            ProjectTrajectoriesRow,
             TopLevelRowCount
         };
 
@@ -85,6 +91,8 @@ namespace robot_qt_viewer
         QString trajectoryInfoText(int row) const;
         QString thicknessInfoText(int row) const;
 
+        QVector<QPair<QString, QString>> m_projectTrajectories;
+        QString m_activeProjectTrajectory;
         QString m_trajectoryName;
         CoatingAnalysisTrajectoryInfo m_trajectoryInfo;
         QVector<CoatingAnalysisWorkpieceItem> m_workpieces;

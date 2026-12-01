@@ -98,6 +98,11 @@ namespace robot_qt_viewer
         }
     }
 
+    bool CoatingAnalysisTreeModel::canToggleModelVisibility(const QString& modelId) const
+    {
+        return m_modelVisibility.contains(modelId);
+    }
+
     void CoatingAnalysisTreeModel::setThickness(
         bool hasThickness,
         const spraythickness::ThicknessMetrics& metrics)
@@ -125,6 +130,22 @@ namespace robot_qt_viewer
         endResetModel();
     }
 
+    void CoatingAnalysisTreeModel::setProjectTrajectories(
+        const QVector<QPair<QString, QString>>& trajectories, const QString& activeId)
+    {
+        if(m_projectTrajectories == trajectories && m_activeProjectTrajectory == activeId) return;
+        beginResetModel();
+        m_projectTrajectories = trajectories;
+        m_activeProjectTrajectory = activeId;
+        endResetModel();
+    }
+
+    QString CoatingAnalysisTreeModel::projectTrajectoryId(const QModelIndex& index) const
+    {
+        if(nodeKind(index) != CoatingAnalysisNodeKind::ProjectTrajectory || index.row() >= m_projectTrajectories.size()) return {};
+        return m_projectTrajectories[index.row()].first;
+    }
+
     CoatingAnalysisNodeKind CoatingAnalysisTreeModel::nodeKind(const QModelIndex& index) const
     {
         if(!index.isValid()) {
@@ -139,6 +160,8 @@ namespace robot_qt_viewer
                 return CoatingAnalysisNodeKind::Waypoints;
             case ModelsRow:
                 return CoatingAnalysisNodeKind::Models;
+            case ProjectTrajectoriesRow:
+                return CoatingAnalysisNodeKind::ProjectTrajectories;
             case ThicknessRow:
             default:
                 return CoatingAnalysisNodeKind::Thickness;
@@ -152,6 +175,8 @@ namespace robot_qt_viewer
             return CoatingAnalysisNodeKind::Waypoint;
         case ModelsRow:
             return CoatingAnalysisNodeKind::Model;
+        case ProjectTrajectoriesRow:
+            return CoatingAnalysisNodeKind::ProjectTrajectory;
         case ThicknessRow:
         default:
             return CoatingAnalysisNodeKind::ThicknessInfo;
@@ -226,6 +251,8 @@ namespace robot_qt_viewer
             return hasWaypoints() ? m_loadedWaypointCount : 0;
         case ModelsRow:
             return m_workpieces.size();
+        case ProjectTrajectoriesRow:
+            return m_projectTrajectories.size();
         case ThicknessRow:
             return m_hasThickness ? 6 : 0;
         default:
@@ -279,6 +306,11 @@ namespace robot_qt_viewer
                         ? m_workpieces[row].id : m_workpieces[row].name)
                     : QString();
                 break;
+            case CoatingAnalysisNodeKind::ProjectTrajectories:
+                return coatingAnalysisTranslate(m_languageCode, QStringLiteral("Project Trajectories")) +
+                    QStringLiteral("  |  %1").arg(m_projectTrajectories.size());
+            case CoatingAnalysisNodeKind::ProjectTrajectory:
+                return row < m_projectTrajectories.size() ? QVariant(m_projectTrajectories[row].second) : QVariant();
             case CoatingAnalysisNodeKind::ThicknessInfo:
                 displayText = thicknessInfoText(row);
                 break;
@@ -290,13 +322,17 @@ namespace robot_qt_viewer
         if(role == Qt::ForegroundRole && kind == CoatingAnalysisNodeKind::Model) {
             if(row >= 0 && row < m_workpieces.size()) {
                 const QString id = m_workpieces[row].id;
-                const bool visible = m_modelVisibility.contains(id)
-                    ? m_modelVisibility.value(id)
-                    : true;
+                const bool visible = m_modelVisibility.value(id, false);
                 if(!visible) {
                     return QVariant(QColor(150, 150, 150));
                 }
             }
+        }
+        if(role == Qt::FontRole && kind == CoatingAnalysisNodeKind::ProjectTrajectory &&
+            !m_activeProjectTrajectory.isEmpty() && projectTrajectoryId(index) == m_activeProjectTrajectory) {
+            QFont font;
+            font.setBold(true);
+            return font;
         }
         if(role == Qt::FontRole && kind == CoatingAnalysisNodeKind::Model) {
             if(row >= 0 && row < m_workpieces.size() &&
@@ -325,6 +361,8 @@ namespace robot_qt_viewer
             return hasWaypoints();
         case ModelsRow:
             return hasModels();
+        case ProjectTrajectoriesRow:
+            return !m_projectTrajectories.isEmpty();
         case ThicknessRow:
             return m_hasThickness;
         default:
@@ -362,10 +400,9 @@ namespace robot_qt_viewer
             return QString();
         }
         const spraytrajectory::SprayPathPoint& point = (*m_waypoints)[index];
-        return coatingAnalysisTranslate(m_languageCode, QStringLiteral("#%1    t=%2 s    %3")
+        return coatingAnalysisTranslate(m_languageCode, QStringLiteral("#%1    t=%2 s")
             .arg(index)
-            .arg(point.time, 0, 'f', 2)
-            .arg(point.sprayEnabled ? QStringLiteral("spray") : QStringLiteral("stop")));
+            .arg(point.time, 0, 'f', 2));
     }
 
     QString CoatingAnalysisTreeModel::trajectoryInfoText(int row) const

@@ -1,3 +1,4 @@
+#include "ToolTcpFrames.h"
 #include "SceneExplorerViewModelBuilder.h"
 #include "SceneEntitySemantics.h"
 #include "UserCoordinateFrame.h"
@@ -167,6 +168,12 @@ namespace
         if(asset == nullptr || asset->visualPath.empty()) {
             return nullptr;
         }
+        // A mesh path identifies shared geometry, not a second tool entity.
+        // Converted tools have no source object; never borrow an unrelated
+        // instance's name or editing frames just because it uses the same STL.
+        if(robot_qt_viewer::attachmentRole(*asset) == "tool") {
+            return nullptr;
+        }
 
         const simulation_project::SceneObjectDesc* firstMatch = nullptr;
         for(const simulation_project::SceneObjectDesc& object : document.objects) {
@@ -198,7 +205,9 @@ namespace
                     break;
                 }
             }
-            if(asset != nullptr && asset->visualPath == object.sourcePath) {
+            if(asset != nullptr && asset->visualPath == object.sourcePath &&
+                (robot_qt_viewer::attachmentRole(*asset) != "tool" ||
+                    attachment.sourceObjectId == object.id)) {
                 return true;
             }
         }
@@ -423,9 +432,11 @@ namespace
             }
             view.transformEditorVisible = true;
             view.transformEditorEnabled = true;
-            view.transformEditorTitle = QString("Scene object transform: %1").arg(selectedNode.id);
+            view.transformEditorTitle = robot_qt_viewer::belongsToUserFrame(document,*object)
+                ? QStringLiteral("工件变换（相对用户坐标系）: %1").arg(selectedNode.id)
+                : QString("Scene object transform (WORLD): %1").arg(selectedNode.id);
             view.transformTarget = selectedNode;
-            view.transform = object->transform;
+            view.transform = robot_qt_viewer::sceneObjectEditTransform(document,*object);
             return;
         }
 
@@ -576,8 +587,10 @@ namespace
                     view.selectionDetails.push_back(QString("visual scale: %1").arg(object.visualScale));
                     view.selectionDetails.push_back(QString("collision scale: %1").arg(object.collisionScale));
                     view.readOnlyTransformMatrixVisible = true;
-                    view.readOnlyTransformTitle = QString("Scene object transform: %1").arg(selectedNode.id);
-                    view.readOnlyTransformMatrixText = displayTransformMatrixText(object.transform);
+                    view.readOnlyTransformTitle = robot_qt_viewer::belongsToUserFrame(document,object)
+                        ? QStringLiteral("工件变换（相对用户坐标系）: %1").arg(selectedNode.id)
+                        : QString("Scene object transform (WORLD): %1").arg(selectedNode.id);
+                    view.readOnlyTransformMatrixText = displayTransformMatrixText(robot_qt_viewer::sceneObjectEditTransform(document,object));
                     break;
                 }
             }
@@ -933,12 +946,13 @@ namespace robot_qt_viewer
         for(const auto& attachment:document.mountedAttachments) {
             const auto* asset=findAttachmentAsset(document,attachment.assetId);
             if(!asset) continue;
-            for(const auto& frame:asset->functionalFrames) if(frame.frameType=="tcp") {
-                view.nodes.push_back(makeNode(QString::fromStdString("frame:tcp:"+attachment.id),framesGroupId,SceneExplorerNodeKind::CoordinateFrame,
-                    frameLabel(QString::fromStdString("TCP - "+(attachment.name.empty()?attachment.id:attachment.name)),"tcp:"+attachment.id),
-                    QString::fromStdString(attachment.id),QStringLiteral("TCP"),QString(),QString(),true));
-                break;
-            }
+            const auto current = activeTcp(asset->functionalFrames);
+            if(current == asset->functionalFrames.end()) continue;
+            const auto label = QString::fromStdString("TCP - "+(attachment.name.empty()?attachment.id:attachment.name)+" / "+current->name);
+            const auto key = tcpStateKey(asset->id,current->id);
+            const bool visible = coordinateFrameVisible(document,key) && coordinateFrameVisible(document,"tcp:"+attachment.id);
+            view.nodes.push_back(makeNode(QString::fromStdString("frame:tcp:"+attachment.id),framesGroupId,SceneExplorerNodeKind::CoordinateFrame,
+                visible ? label : label+QStringLiteral(" [hidden]"),QString::fromStdString(attachment.id),QStringLiteral("TCP"),QString(),QString(),true));
         }
         const bool hasUserFrame=!robot_qt_viewer::coordinateFrameDeleted(document,"user");
         const QString userFrameNodeId=hasUserFrame?QStringLiteral("frame:user"):QString();
@@ -1079,8 +1093,21 @@ namespace robot_qt_viewer
                     QStringLiteral("%1 [%2]").arg(assetName, typeName),
                     assetId,
                     assetName,
-                    QString(),
+                    typeName,
                     QString("id: %1\nvisual: %2").arg(assetId, QString::fromStdString(asset.visualPath))));
+                if(typeName != "tool") continue;
+                const auto active = activeTcp(asset.functionalFrames);
+                for(const auto& frame : asset.functionalFrames) {
+                    if(frame.frameType != "tcp") continue;
+                    const auto key = tcpStateKey(asset.id, frame.id);
+                    const QString name = QString::fromStdString(frame.name.empty() ? frame.id : frame.name);
+                    QString label = name;
+                    const bool enabled = active != asset.functionalFrames.end() && active->id == frame.id;
+                    if(enabled) label += QStringLiteral(" [\u5f53\u524d]");
+                    if(!coordinateFrameVisible(document,key,enabled)) label += QStringLiteral(" [hidden]");
+                    view.nodes.push_back(makeNode(QString::fromStdString(key), assetsGroupId + ":" + assetId,
+                        SceneExplorerNodeKind::ToolTcp, label, assetId, name, QString::fromStdString(frame.id)));
+                }
             }
         }
 

@@ -56,6 +56,7 @@ else()
     set( CMAKE_AUTORCC ON )
     set( CMAKE_AUTOUIC ON )
 
+    add_subdirectory(RobotProgramServices)
     add_subdirectory( RobotViewerCore )
 
     foreach( each_comp_ ${${PACKAGE_NAME}_Components} )

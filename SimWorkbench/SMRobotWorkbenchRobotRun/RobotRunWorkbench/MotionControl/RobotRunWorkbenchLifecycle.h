@@ -69,6 +69,12 @@ namespace robot_qt_viewer
         robotruntime::IRobotRunService& m_runService;
     };
 
+    QString collisionOptimizationWorkbenchId();
+    bool registerCollisionOptimizationWorkbench(RobotQtViewerWorkbenchPackageRegistry& catalog, const QString& packageId);
+    RobotQtViewerWorkbenchRuntimeContributionFactoryDesc makeCollisionOptimizationWorkbenchFactory(
+        RobotQtViewerDocumentContext& context, RobotQtViewerDocumentViewRegistry& registry,
+        std::function<void(std::function<void(const QString&)>)> bindSelect);
+
     bool registerRobotRunWorkbenchContribution(
         RobotQtViewerWorkbenchPackageRegistry& catalog);
     RobotQtViewerWorkbenchRuntimeContributionFactoryDesc

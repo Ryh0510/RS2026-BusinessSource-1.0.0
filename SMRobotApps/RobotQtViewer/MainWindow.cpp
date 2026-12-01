@@ -1,5 +1,8 @@
+#include "ToolTcpFrames.h"
+#include "NativeRunWorkbenchLifecycle.h"
 #include <QRegularExpression>
 #include "CoatingAnalysisModuleController.h"
+#include "CoatingProjectTrajectory.h"
 #include "CoatingAnalysisPanel.h"
 #include "TrajectoryOptimizationWorkbench.h"
 #include <QJsonArray>
@@ -61,6 +64,9 @@
 #include <QAbstractSpinBox>
 #include <QActionGroup>
 #include <QApplication>
+#include <QPlainTextEdit>
+#include <QInputDialog>
+#include <QLineEdit>
 #include <QByteArray>
 #include <QColor>
 #include <QCloseEvent>
@@ -665,8 +671,8 @@ MainWindow::MainWindow(
             }
         });
     connect(m_viewport, &RobotViewport::robotStateUpdated, this, [this]() {
-        if(m_robotRunWorkbenchPort != nullptr) {
-            m_robotRunWorkbenchPort->handleRobotStateUpdated();
+        for(auto* runPort : {m_robotRunWorkbenchPort, m_nativeRunWorkbenchPort}) if(runPort) {
+            runPort->handleRobotStateUpdated();
         }
     });
 
@@ -1222,6 +1228,7 @@ void MainWindow::createActions()
     workbenchGroup->setExclusive(true);
 
     m_browseWorkbenchAction = new QAction(this);
+    m_browseWorkbenchAction->setObjectName(QStringLiteral("projectAssemblyWorkbench"));
     m_browseWorkbenchAction->setCheckable(true);
     m_browseWorkbenchAction->setActionGroup(workbenchGroup);
     m_browseWorkbenchAction->setChecked(true);
@@ -1230,6 +1237,7 @@ void MainWindow::createActions()
     });
 
     m_motionWorkbenchAction = new QAction(this);
+    m_motionWorkbenchAction->setObjectName(QStringLiteral("robotRunWorkbench"));
     m_motionWorkbenchAction->setCheckable(true);
     m_motionWorkbenchAction->setActionGroup(workbenchGroup);
     connect(m_motionWorkbenchAction, &QAction::triggered, this, [this]() {
@@ -1237,6 +1245,7 @@ void MainWindow::createActions()
     });
 
     m_toolSetupWorkbenchAction = new QAction(this);
+    m_toolSetupWorkbenchAction->setObjectName(QStringLiteral("toolSetupWorkbench"));
     m_toolSetupWorkbenchAction->setCheckable(true);
     m_toolSetupWorkbenchAction->setActionGroup(workbenchGroup);
     connect(m_toolSetupWorkbenchAction, &QAction::triggered, this, [this]() {
@@ -1268,6 +1277,7 @@ void MainWindow::createActions()
     });
 
     m_collisionWorkbenchAction = new QAction(this);
+    m_collisionWorkbenchAction->setObjectName(QStringLiteral("collisionConfigWorkbench"));
     m_collisionWorkbenchAction->setCheckable(true);
     m_collisionWorkbenchAction->setActionGroup(workbenchGroup);
     connect(m_collisionWorkbenchAction, &QAction::triggered, this, [this]() {
@@ -1275,6 +1285,7 @@ void MainWindow::createActions()
     });
 
     m_trajectoryPlanningWorkbenchAction = new QAction(this);
+    m_trajectoryPlanningWorkbenchAction->setObjectName(QStringLiteral("motionPlanningWorkbench"));
     m_trajectoryPlanningWorkbenchAction->setCheckable(true);
     m_trajectoryPlanningWorkbenchAction->setActionGroup(workbenchGroup);
     connect(m_trajectoryPlanningWorkbenchAction, &QAction::triggered, this, [this]() {
@@ -1284,6 +1295,7 @@ void MainWindow::createActions()
     });
 
     m_sprayProcessWorkbenchAction = new QAction(this);
+    m_sprayProcessWorkbenchAction->setObjectName(QStringLiteral("sprayProcessWorkbench"));
     m_sprayProcessWorkbenchAction->setCheckable(true);
     m_sprayProcessWorkbenchAction->setActionGroup(workbenchGroup);
     connect(m_sprayProcessWorkbenchAction, &QAction::triggered, this, [this]() {
@@ -1293,6 +1305,7 @@ void MainWindow::createActions()
     });
 
     m_coatingAnalysisWorkbenchAction = new QAction(this);
+    m_coatingAnalysisWorkbenchAction->setObjectName(QStringLiteral("coatingAnalysisWorkbench"));
     m_coatingAnalysisWorkbenchAction->setCheckable(true);
     m_coatingAnalysisWorkbenchAction->setActionGroup(workbenchGroup);
     connect(m_coatingAnalysisWorkbenchAction, &QAction::triggered, this, [this]() {
@@ -1302,6 +1315,7 @@ void MainWindow::createActions()
     });
 
     m_digitalTwinWorkbenchAction = new QAction(this);
+    m_digitalTwinWorkbenchAction->setObjectName(QStringLiteral("digitalTwinWorkbench"));
     m_digitalTwinWorkbenchAction->setCheckable(true);
     m_digitalTwinWorkbenchAction->setActionGroup(workbenchGroup);
     connect(m_digitalTwinWorkbenchAction, &QAction::triggered, this, [this]() {
@@ -1761,17 +1775,8 @@ void MainWindow::enterWorkbench(
     const QString freeformId = QString::fromLatin1(robot_qt_viewer::kFreeformTrajPlanWorkbenchId);
     const bool handoffToRun = previousId == freeformId && workbenchId ==
         robot_qt_viewer::robotQtViewerWorkbenchId(robot_qt_viewer::RobotQtViewerWorkbenchKind::Motion);
-    if(m_viewport && m_freeformTrajPlanDataSource && previousId != workbenchId &&
-        (handoffToRun || workbenchId == freeformId)) {
-        placementError = robot_qt_viewer::applyFreeformWorkpiecePlacement(m_documentContext,
-            *m_freeformTrajPlanDataSource, handoffToRun, [this](const auto& document) {
-                return m_viewport->applyUserCoordinateFrameDocument(document);
-            });
-        if(placementError.isEmpty() && handoffToRun && m_robotRunWorkbenchPort &&
-            m_freeformTrajPlanDataSource->snapshot().hasTrajectory()) {
-            m_robotRunWorkbenchPort->selectFreeformTrajectory();
-        }
-    }
+    if(handoffToRun && m_robotRunWorkbenchPort && m_freeformTrajPlanDataSource &&
+        m_freeformTrajPlanDataSource->snapshot().hasTrajectory()) m_robotRunWorkbenchPort->selectFreeformTrajectory();
 
     robot_qt_viewer::RobotQtViewerEvent taskEvent;
     taskEvent.kind = robot_qt_viewer::RobotQtViewerEventKind::TaskStateChanged;
@@ -1785,6 +1790,7 @@ void MainWindow::enterWorkbench(
     }
     if(m_viewport != nullptr) {
         m_viewport->setInteractionMode(toProjectSceneInteractionMode(m_workbenchManager.viewportMode()));
+        m_viewport->setFreeformPlanningViewActive(workbenchId == freeformId);
     }
     updateTaskPanel();
     updateRobotRunDetailsDockVisibility();
@@ -1918,7 +1924,7 @@ void MainWindow::updateRobotRunDetailsDockVisibility()
     }
 
     const bool inRobotRunWorkbench =
-        m_workbenchManager.activeWorkbench() == robot_qt_viewer::RobotQtViewerWorkbenchKind::Motion;
+        m_workbenchManager.activeWorkbenchId() == robot_qt_viewer::robotQtViewerWorkbenchId(robot_qt_viewer::RobotQtViewerWorkbenchKind::Motion);
     const bool visible = m_robotRunDetailsRequested && inRobotRunWorkbench;
     m_bottomPanelDock->setVisible(visible);
     if(m_robotRunDetailsAction != nullptr) {
@@ -1943,8 +1949,12 @@ void MainWindow::updateTaskPanel()
     if(m_sceneExplorerDock != nullptr) {
         m_sceneExplorerDock->setVisible(!isFreeformTrajPlan);
     }
-    const bool isCoating = m_workbenchManager.activeWorkbenchId() == robot_qt_viewer::robotQtViewerWorkbenchId(robot_qt_viewer::RobotQtViewerWorkbenchKind::CoatingAnalysis);
+    const bool isPassSpeed = activeWorkbenchId == robot_qt_viewer::passSpeedOptimizationWorkbenchId();
+    const bool isCoating = isPassSpeed || activeWorkbenchId == robot_qt_viewer::robotQtViewerWorkbenchId(robot_qt_viewer::RobotQtViewerWorkbenchKind::CoatingAnalysis);
     if(auto* dock=findChild<QDockWidget*>(QStringLiteral("coatingAnalysisDetailsDock"))) dock->setVisible(isCoating);
+    if(!isPassSpeed) {
+        if(auto* dock=findChild<QDockWidget*>(QStringLiteral("speedOptimizationOutputDock"))) dock->hide();
+    }
     const bool isOptimization = activeWorkbenchId == QStringLiteral("smrobot.mode.trajectory-optimization");
     if(auto* dock=findChild<QDockWidget*>(QStringLiteral("trajectoryOptimizationInputDock"))) dock->setVisible(isOptimization);
     if(m_sceneExplorerDock) m_sceneExplorerDock->setVisible(!isFreeformTrajPlan && !isCoating && !isOptimization);
@@ -2744,10 +2754,25 @@ void MainWindow::handleSceneTreeContextMenuAction(
 {
     using NodeKind = robot_qt_viewer::SceneExplorerNodeKind;
     using ActionKind = robot_qt_viewer::SceneTreeIntentController::ContextMenuActionKind;
+    const bool mountedTcpAlias = action.node.kind == NodeKind::CoordinateFrame && action.node.id != "world";
+    if(action.kind == ActionKind::EditTcp || action.kind == ActionKind::AddToolTcp ||
+       action.node.kind == NodeKind::ToolTcp || (mountedTcpAlias &&
+        (action.kind == ActionKind::DeleteCoordinateFrame || action.kind == ActionKind::ShowItem || action.kind == ActionKind::HideItem))) {
+        handleToolTcpAction(action);
+        return;
+    }
+
     if(action.node.kind==NodeKind::Trajectory) {
         QString error;
-        if(action.kind==ActionKind::ShowTrajectory) {
-            if(!m_viewport->showStoredTrajectory(action.node.id,error) || !commitSdkSceneChanges(error))
+        if(action.kind==ActionKind::EnableTrajectory) {
+            if(!robot_qt_viewer::enableCoatingTrajectory(m_documentController, action.node.id, error))
+                statusBar()->showMessage(error,5000);
+            else statusBar()->showMessage(tr("轨迹已启用，可用于涂层预测和速度优化。"),5000);
+        } else if(action.kind==ActionKind::HideTrajectory) {
+            if(!setTrajectoryVisibility(action.node.id,false,error))
+                statusBar()->showMessage(error,5000);
+        } else if(action.kind==ActionKind::ShowTrajectory) {
+            if(!setTrajectoryVisibility(action.node.id,true,error))
                 statusBar()->showMessage(error,5000);
         } else if(action.kind==ActionKind::DeleteTrajectory) {
             if(!m_viewport->deleteStoredTrajectory(action.node.id,error) || !commitSdkSceneChanges(error))
@@ -3250,6 +3275,33 @@ void MainWindow::initializeWorkbenchContributions()
             robot_qt_viewer::makeOwnedSceneExplorerWorkbenchRuntimeContributionFactory(
                 std::move(composition)));
     }
+    const auto collisionOptimizationId = robot_qt_viewer::collisionOptimizationWorkbenchId();
+    if(m_workbenchPackageRegistry.hasWorkbench(collisionOptimizationId)) {
+        registerFactory(robot_qt_viewer::makeCollisionOptimizationWorkbenchFactory(
+            m_documentContext, m_documentViewRegistry, [this](std::function<void(const QString&)> select) {
+                m_selectCollisionOptimizationTrajectory = std::move(select);
+            }));
+    }
+    if(m_workbenchPackageRegistry.hasWorkbench(robot_qt_viewer::nativeRunWorkbenchId())) {
+        robot_qt_viewer::NativeRunWorkbenchComposition composition;
+        composition.documentContext = &m_documentContext;
+        composition.documentViewRegistry = &m_documentViewRegistry;
+        composition.runService = m_robotRunService.get();
+        composition.mainWindow = this;
+        composition.detailsTitle = QStringLiteral("Robot Program / CNT Details");
+        composition.showStatus = [this](const QString& message, int timeoutMs) {
+            statusBar()->showMessage(message, timeoutMs);
+        };
+        composition.bindShellPort = [this](robot_qt_viewer::RobotRunWorkbenchShellPort* port) {
+            m_nativeRunWorkbenchPort = port;
+        };
+        composition.openCollisionOptimization = [this, collisionOptimizationId](const QString& id) {
+            if(m_selectCollisionOptimizationTrajectory) m_selectCollisionOptimizationTrajectory(id);
+            enterWorkbench(collisionOptimizationId, QStringLiteral("nativeProgramCollisionOptimization"));
+        };
+        registerFactory(robot_qt_viewer::makeOwnedNativeRunWorkbenchRuntimeContributionFactory(
+            std::move(composition)));
+    }
     if(m_workbenchPackageRegistry.hasWorkbench(Kind::Motion)) {
         robot_qt_viewer::RobotRunWorkbenchComposition composition;
         composition.documentContext = &m_documentContext;
@@ -3473,9 +3525,22 @@ void MainWindow::initializeWorkbenchContributions()
                 updateThicknessLegendOverlayGeometry();
             }
         };
-        registerFactory(
-            robot_qt_viewer::makeOwnedPaintingAnalysisWorkbenchRuntimeContributionFactory(
-                std::move(composition)));
+        composition.showSpeedOptimizationOutput = [this](const QString& output) {
+            auto* dock = findChild<QDockWidget*>(QStringLiteral("speedOptimizationOutputDock"));
+            if(!dock) {
+                dock = new QDockWidget(QStringLiteral("Pass Speed Optimization"), this);
+                dock->setObjectName(QStringLiteral("speedOptimizationOutputDock"));
+                auto* text = new QPlainTextEdit(dock);
+                text->setReadOnly(true);
+                dock->setWidget(text);
+                addDockWidget(Qt::BottomDockWidgetArea, dock);
+            }
+            if(auto* text = qobject_cast<QPlainTextEdit*>(dock->widget())) text->setPlainText(output);
+            dock->show();
+            dock->raise();
+        };
+        for(auto& factory : robot_qt_viewer::makeOwnedPaintingAnalysisWorkbenchRuntimeContributionFactories(
+                std::move(composition))) registerFactory(std::move(factory));
     }
     const QString optimizationId = QStringLiteral("smrobot.mode.trajectory-optimization");
     if(m_workbenchPackageRegistry.hasWorkbench(optimizationId)) {
@@ -3622,8 +3687,8 @@ void MainWindow::addRobotLinksToTree(
     const QStringList& movableJoints,
     const QStringList& movableJointTypes)
 {
-    if(m_robotRunWorkbenchPort != nullptr) {
-        m_robotRunWorkbenchPort->setRobotRuntime(robotId, movableJoints, movableJointTypes);
+    for(auto* runPort : {m_robotRunWorkbenchPort, m_nativeRunWorkbenchPort}) if(runPort) {
+        runPort->setRobotRuntime(robotId, movableJoints, movableJointTypes);
     }
 
     if(m_sceneExplorerWorkbenchPort != nullptr) {
@@ -3738,7 +3803,13 @@ void MainWindow::handleSceneExplorerNodeActivated(const robot_qt_viewer::SceneEx
     const robot_qt_viewer::SceneSelectionIntent intent =
         m_sceneExplorerWorkbenchPort->selectionIntentForNode(node);
     updateWorkbenchActions();
+    if(intent.kind != robot_qt_viewer::SceneSelectionIntentKind::SelectToolTcp)
+        m_viewport->setSelectedToolTcp({}, {});
     switch(intent.kind) {
+    case robot_qt_viewer::SceneSelectionIntentKind::SelectToolTcp:
+        m_viewport->setSelectedToolTcp(intent.itemId, intent.linkName);
+        updateTaskPanel();
+        return;
     case robot_qt_viewer::SceneSelectionIntentKind::Clear:
         if(!selectRobotContext(QString())) {
             return;
@@ -4221,9 +4292,56 @@ bool MainWindow::setUserCoordinateFrame(const simulation_project::TransformDesc&
     return true;
 }
 
+bool MainWindow::followControllerPosition(const QJsonObject& position, QString& error)
+{
+    const QString robotId = m_appController.selectedRobotId();
+    std::vector<std::string> names;
+    std::vector<double> controllerDegrees;
+    for (int axis = 1; axis <= 6; ++axis) {
+        const auto value = position.value(QString("j%1").arg(axis));
+        if (!value.isDouble() || !std::isfinite(value.toDouble())) {
+            error = tr("控制器未返回完整的六轴角度。");
+            return false;
+        }
+        names.push_back(QString("J%1").arg(axis).toStdString());
+        controllerDegrees.push_back(value.toDouble());
+    }
+    if (!m_viewport || robotId.isEmpty() || !m_viewport->setRobotControllerJointValuesByDof(robotId, controllerDegrees)) {
+        error = tr("请在 RWS 中选择具有 J1 至 J6 的对应机器人。");
+        return false;
+    }
+    return true;
+}
+
+bool MainWindow::displayCaptureTrajectory(const QJsonObject& record, QString& error)
+{
+    if (!m_viewport) return false;
+    auto display = record;
+    if (record.value("frame").toString() == "fanuc_world") {
+        simulation_project::TransformDesc base;
+        if (!m_viewport->robotLinkTransform(m_appController.selectedRobotId().toStdString(), "wbase", base)) {
+            error = tr("Please select the FANUC robot with a wbase frame.");
+            return false;
+        }
+        const auto transform = tcpTransformMatrix(base);
+        QJsonArray points;
+        for (const auto& entry : record.value("points").toArray()) {
+            auto point = entry.toObject();
+            const auto xyz = point.value("position_m").toArray();
+            const Eigen::Vector3d world = transform * Eigen::Vector3d(xyz[0].toDouble(), xyz[1].toDouble(), xyz[2].toDouble());
+            point["position_m"] = QJsonArray{world.x(),world.y(),world.z()};
+            points.append(point);
+        }
+        display["points"] = points;
+        display["frame"] = "world";
+    }
+    return m_viewport->loadTrajectoryRecord(display,error) && commitSdkSceneChanges(error);
+}
+
 bool MainWindow::commitSdkSceneChanges(QString& error)
 {
-    const auto candidate=m_viewport->runtimeDocumentSnapshot();
+    auto candidate=m_viewport->runtimeDocumentSnapshot();
+    robot_qt_viewer::retainCoatingTrajectorySelection(m_documentContext.document(), candidate);
     const auto result=m_documentController.mutateProject(QStringLiteral("sdkTrajectory"),
         robot_qt_viewer::ProjectDirtyPolicy::UserEdit,
         [&](simulation_project::ProjectDocumentService& service,bool& changed,std::string&) {
@@ -4250,8 +4368,8 @@ bool MainWindow::reloadViewportProject(const QString& operationId)
     const QString previousCollisionDetectorId = !configuredCollisionDetectorId.isEmpty()
         ? configuredCollisionDetectorId
         : m_appController.inspectorContext().activeCollisionDetectorId();
-    if(m_robotRunWorkbenchPort != nullptr) {
-        m_robotRunWorkbenchPort->clearRuntime();
+    for(auto* runPort : {m_robotRunWorkbenchPort, m_nativeRunWorkbenchPort}) if(runPort) {
+        runPort->clearRuntime();
     }
     clearInspectorSelectionContext();
 
@@ -4307,4 +4425,207 @@ bool MainWindow::reloadViewportProject(const QString& operationId)
         << ", objects=" << reloadResult.objectCount
         << ", detectors=" << reloadResult.detectorCount;
     return true;
+}
+
+void MainWindow::handleToolTcpAction(const robot_qt_viewer::SceneTreeIntentController::ContextMenuAction& action)
+{
+    using Action = robot_qt_viewer::SceneTreeIntentController::ContextMenuActionKind;
+    using namespace robot_qt_viewer;
+    using Frame = simulation_project::AttachmentFunctionalFrameDesc;
+    if(!prepareEditSessionTransition(RobotQtViewerWorkbenchTransitionCause::TaskHandoff, "toolTcp", false)) return;
+    const auto& doc = m_appController.document();
+    const simulation_project::ProjectDocumentService service(doc);
+    const bool mounted = action.kind == Action::EditTcp || action.node.kind == SceneExplorerNodeKind::CoordinateFrame;
+    const bool add = action.kind == Action::AddToolTcp;
+    const bool edit = action.kind == Action::EditToolTcp || action.kind == Action::EditTcp || add;
+    const bool erase = action.kind == Action::DeleteToolTcp || action.kind == Action::DeleteCoordinateFrame;
+    const auto* attachment = mounted ? service.findMountedAttachment(action.node.id.toStdString()) : nullptr;
+    if(mounted && !attachment) return;
+    const auto assetId = mounted ? attachment->assetId : action.node.id.toStdString();
+    const auto* asset = service.findAttachmentAsset(assetId);
+    if(!asset) return;
+    const auto& frames = asset->functionalFrames;
+    const auto current = activeTcp(frames);
+    auto selected = mounted || add ? current : std::find_if(frames.begin(), frames.end(), [&](const Frame& f){
+        return f.frameType == "tcp" && f.id == action.node.linkName.toStdString();
+    });
+    if(!edit && selected == frames.end()) return;
+    if(action.kind == Action::EditToolTcp && selected == frames.end()) return;
+    const bool creating = add || selected == frames.end();
+    const auto frameId = creating ? assetId + ".tcp." + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString() : selected->id;
+    const auto key = tcpStateKey(assetId, frameId);
+    QString name = creating ? QStringLiteral("TCP %1").arg(1+std::count_if(frames.begin(), frames.end(), [](const Frame& f){return f.frameType=="tcp";})) : QString::fromStdString(selected->name);
+    std::string replacement;
+    simulation_project::TransformDesc pose;
+    QJsonObject preference;
+    if(erase && selected == current) {
+        QStringList labels;
+        std::vector<std::string> ids;
+        for(const auto& other : frames) if(other.frameType=="tcp" && other.id!=frameId) {
+            ids.push_back(other.id);
+            labels << QString("%1 (%2)").arg(QString::fromStdString(other.name)).arg(labels.size()+1);
+        }
+        if(ids.empty()) { statusBar()->showMessage(QStringLiteral("\u8bf7\u5148\u6dfb\u52a0\u4e00\u4e2a\u63a5\u66ff\u7684 TCP\u3002"), 5000); return; }
+        bool ok = false;
+        const auto label = QInputDialog::getItem(this, QStringLiteral("\u5220\u9664\u5f53\u524d TCP"), QStringLiteral("\u5220\u9664\u540e\u542f\u7528"), labels, 0, false, &ok);
+        if(!ok) return;
+        replacement = ids.at(labels.indexOf(label));
+    } else if(erase && QMessageBox::question(this, QStringLiteral("\u5220\u9664 TCP"), name + "\uff1f") != QMessageBox::Yes) return;
+    if(edit) {
+        if(!mounted) {
+            bool ok = false;
+            name = QInputDialog::getText(this, QStringLiteral("\u5de5\u5177 TCP"), QStringLiteral("\u5750\u6807\u7cfb\u540d\u79f0"), QLineEdit::Normal, name, &ok).trimmed();
+            if(!ok || name.isEmpty()) return;
+        }
+        // A single installation can expose its flange reference. Unmounted or shared definitions
+        // always have their intrinsic asset mount available as an unambiguous reference.
+        if(!mounted) {
+            for(const auto& instance : doc.mountedAttachments) if(instance.assetId == assetId) {
+                if(attachment) { attachment = nullptr; break; }
+                attachment = &instance;
+            }
+        }
+        std::map<std::string,Eigen::Isometry3d> references{{"asset_mount",Eigen::Isometry3d::Identity()}};
+        const auto* mount = attachment ? service.findRobotMount(attachment->mountFrameId) : nullptr;
+        simulation_project::TransformDesc parent;
+        if(mount && m_viewport && m_viewport->robotLinkTransform(mount->robotId,mount->linkName,parent)) {
+            const auto worldAsset = tcpTransformMatrix(parent)*tcpTransformMatrix(mount->linkToMount)*tcpTransformMatrix(attachment->mountToAssetMount);
+            for(const auto& link : {mount->linkName,std::string("fanuc_flange"),std::string("flange"),std::string("tool0")}) {
+                simulation_project::TransformDesc reference;
+                if(m_viewport->robotLinkTransform(mount->robotId,link,reference)) references[link]=tcpTransformMatrix(reference).inverse()*worldAsset;
+            }
+        }
+        QString ref = references.count("fanuc_flange") ? "fanuc_flange" : mount && references.count(mount->linkName) ? QString::fromStdString(mount->linkName) : QStringLiteral("asset_mount");
+        QString convention = ref=="fanuc_flange" ? "fanuc" : "generic";
+        if(selected != frames.end()) pose = selected->assetMountToFrame;
+        if(!creating) {
+            for(const auto& ext : doc.extensions) {
+                if(ext.key == "rws.tcp." + key) { preference = QJsonDocument::fromJson(QByteArray::fromStdString(ext.serializedPayload)).object(); break; }
+                if(attachment && selected == current && ext.key == "rws.tcp." + attachment->id)
+                    preference = QJsonDocument::fromJson(QByteArray::fromStdString(ext.serializedPayload)).object();
+            }
+        }
+        const QString savedReference = preference.value("reference_link").toString(ref);
+        if(references.count(savedReference.toStdString())) ref=savedReference;
+        convention = preference.value("convention").toString(convention);
+        TcpDefinitionDialog dialog(pose,references,convention,ref,this);
+        const auto saved = preference.value("definition_values").toArray();
+        if(saved.size()==7) {
+            std::array<double,7> fields{};
+            bool valid=true;
+            for(int i=0;i<7;++i) { valid &= saved[i].isDouble(); fields[i]=saved[i].toDouble(); }
+            if(valid) dialog.restoreDefinitionValues(fields);
+        }
+        const QString previewAttachment = attachment ? QString::fromStdString(attachment->id) : QString();
+        const auto clearPreview = [this] { if(m_viewport) m_viewport->clearToolTcpPreview(); };
+        dialog.enableSprayOffset(frames, [this,previewAttachment](const auto& localPose) {
+            if(m_viewport && !previewAttachment.isEmpty()) m_viewport->setToolTcpPreview(previewAttachment,localPose);
+        }, clearPreview, creating);
+        if(dialog.exec() != QDialog::Accepted) return;
+        pose = dialog.assetToTcp();
+        const auto fields = dialog.definitionValues();
+        if(mounted) {
+            const auto result = m_appController.sceneEntityWorkflow().setMountedTcp(action.node.id,pose,dialog.convention(),dialog.referenceLink(),{fields.begin(),fields.end()});
+            if(result.success) {
+                if(!m_viewport || !m_viewport->applyToolTcpDocument(m_appController.document())) {
+                    statusBar()->showMessage(QStringLiteral("Unable to refresh the viewport TCP."),5000);
+                    return;
+                }
+                m_documentController.publishDocumentChanged("toolTcp",false);
+            }
+            statusBar()->showMessage(result.message,5000);
+            return;
+        }
+        QJsonArray values;
+        for(double value : fields) values.append(value);
+        preference = {{"convention",dialog.convention()},{"reference_link",dialog.referenceLink()},{"definition_values",values}};
+    }
+    const auto result = m_documentController.mutateProject("toolTcp", ProjectDirtyPolicy::UserEdit,
+        [&](simulation_project::ProjectDocumentService& writer, bool& changed, std::string& error) {
+            auto* target = writer.findAttachmentAsset(assetId);
+            if(!target) { error="Tool definition no longer exists"; return false; }
+            auto& document = writer.document();
+            if(mounted) {
+                auto* instance = writer.findMountedAttachment(action.node.id.toStdString());
+                if(!instance) { error="Mounted tool no longer exists"; return false; }
+                target = editableMountedTool(writer,*instance);
+            }
+            const auto targetKey = tcpStateKey(target->id,frameId);
+            auto& list = target->functionalFrames;
+            auto it = std::find_if(list.begin(), list.end(), [&](const Frame& f){return f.id==frameId && f.frameType=="tcp";});
+            if(!creating && it==list.end()) { error="TCP no longer exists"; return false; }
+            if(edit) {
+                if(creating) {
+                    const bool first = std::none_of(list.begin(),list.end(),[](const Frame& f){return f.frameType=="tcp";});
+                    // Materialize the implicit primary on legacy single-TCP tools before appending.
+                    auto active = activeTcp(list);
+                    if(active!=list.end()) active->primary=true;
+                    list.push_back({frameId,name.toStdString(),"tcp",pose,first});
+                } else { it->name=name.toStdString(); it->assetMountToFrame=pose; }
+                const std::string prefKey="rws.tcp."+key;
+                auto prior=std::find_if(document.extensions.begin(),document.extensions.end(),[&](const auto& ext){return ext.key==prefKey;});
+                const auto payload=QJsonDocument(preference).toJson(QJsonDocument::Compact).toStdString();
+                if(prior==document.extensions.end()) document.extensions.push_back({prefKey,1,payload}); else prior->serializedPayload=payload;
+            } else if(erase) {
+                list.erase(it);
+                if(!replacement.empty()) for(auto& f:list) f.primary=f.id==replacement;
+                document.extensions.erase(std::remove_if(document.extensions.begin(),document.extensions.end(),[&](const auto& e){
+                    return e.key=="rws.frame."+targetKey || e.key=="rws.tcp."+targetKey;
+                }),document.extensions.end());
+            } else if(action.kind==Action::EnableToolTcp) {
+                for(auto& f:list) f.primary=f.id==frameId;
+                // The selected TCP becomes visible even if it was explicitly hidden as a spare.
+                document.extensions.erase(std::remove_if(document.extensions.begin(),document.extensions.end(),
+                    [&](const auto& ext){return ext.key=="rws.frame."+targetKey;}),document.extensions.end());
+                for(const auto& instance : document.mountedAttachments) {
+                    if(instance.assetId==target->id && !coordinateFrameVisible(document,"tcp:"+instance.id))
+                        setCoordinateFrameState(document,"tcp:"+instance.id,true,false);
+                }
+            } else {
+                const bool visible = action.kind==Action::ShowToolTcp || action.kind==Action::ShowItem;
+                setCoordinateFrameState(document,targetKey,visible,false);
+                for(const auto& instance : document.mountedAttachments) {
+                    if(instance.assetId==target->id && activeTcp(list)==it && visible && !coordinateFrameVisible(document,"tcp:"+instance.id))
+                        setCoordinateFrameState(document,"tcp:"+instance.id,true,false);
+                }
+            }
+            changed=true;
+            return true;
+        });
+    if(result.success) {
+        if(!m_viewport || !m_viewport->applyToolTcpDocument(m_appController.document())) {
+            statusBar()->showMessage(QStringLiteral("Unable to refresh the viewport TCP."),5000);
+            return;
+        }
+        m_documentController.publishDocumentChanged("toolTcp",false);
+    } else statusBar()->showMessage(result.message,5000);
+}
+
+bool MainWindow::commitTrajectoryVisibility(QString& error)
+{
+    const auto snapshot=m_viewport->runtimeDocumentSnapshot();
+    const auto state=std::find_if(snapshot.extensions.begin(),snapshot.extensions.end(),
+        [](const auto& extension){return extension.key=="rws.active_trajectory";});
+    if(state==snapshot.extensions.end()) return true;
+    // Copy only the reference-curve display state, never live robot poses,
+    // source points, tools or collision configuration from the runtime snapshot.
+    const auto result=m_documentController.mutateProject(QStringLiteral("trajectoryVisibility"),
+        robot_qt_viewer::ProjectDirtyPolicy::UserEdit,
+        [&](simulation_project::ProjectDocumentService& service,bool& changed,std::string&) {
+            auto& extensions=service.document().extensions;
+            const auto previous=std::find_if(extensions.begin(),extensions.end(),
+                [](const auto& extension){return extension.key=="rws.active_trajectory";});
+            changed=previous==extensions.end() || previous->serializedPayload!=state->serializedPayload;
+            if(previous==extensions.end()) extensions.push_back(*state);
+            else if(changed) *previous=*state;
+            return true;
+        },simulation_project::ProjectChangeDomain::View);
+    if(!result.success) {error=result.message;return false;}
+    return true;
+}
+
+bool MainWindow::setTrajectoryVisibility(const QString& id,bool visible,QString& error)
+{
+    return (visible ? m_viewport->showStoredTrajectory(id,error) : m_viewport->hideStoredTrajectory(id,error)) &&
+        commitTrajectoryVisibility(error);
 }

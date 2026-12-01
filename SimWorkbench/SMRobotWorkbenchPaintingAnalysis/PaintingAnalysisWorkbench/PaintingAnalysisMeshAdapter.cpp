@@ -3,6 +3,9 @@
 #include <CustomLog/CustomLog.h>
 #include <SimulationProject/RuntimePaths.h>
 
+#include <QDataStream>
+#include <QSaveFile>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -232,30 +235,8 @@ namespace robot_qt_viewer
             return const_cast<assetcore::ModelDesc&>(model).get_local();
         }
 
-        std::uint64_t adaptiveMeshCacheKey(
-            const assetcore::ModelDesc& model,
-            const std::string& sourcePath,
-            const Eigen::Isometry3d& worldFromModel,
-            const AdaptiveMeshOptions& options)
+        void hashMeshGeometry(std::uint64_t& hash, const assetcore::ModelDesc& model)
         {
-            std::uint64_t hash = 1469598103934665603ULL;
-            hashValue(hash, kAdaptiveMeshCacheVersion);
-            hashValue(hash, sourcePath.size());
-            hashBytes(hash, sourcePath.data(), sourcePath.size());
-            for(int row = 0; row < 4; ++row) {
-                for(int column = 0; column < 4; ++column) {
-                    hashValue(hash, worldFromModel.matrix()(row, column));
-                }
-            }
-            hashVector3(hash, options.axisOrigin);
-            hashVector3(hash, options.axisDirection);
-            hashVector2(hash, options.selectionMinimum);
-            hashVector2(hash, options.selectionMaximum);
-            hashValue(hash, options.simplificationPercent);
-            for(const Eigen::Vector2d& point : options.selectionPolygon) {
-                hashVector2(hash, point);
-            }
-            hashValue(hash, options.selectionPolygon.size());
             hashValue(hash, model.subMeshCount());
             const glm::mat4 local = readModelLocalTransform(model);
             for(int column = 0; column < 4; ++column) {
@@ -281,6 +262,33 @@ namespace robot_qt_viewer
                         geometry.indices.size() * sizeof(geometry.indices.front()));
                 }
             }
+        }
+
+        std::uint64_t adaptiveMeshCacheKey(
+            const assetcore::ModelDesc& model,
+            const std::string& sourcePath,
+            const Eigen::Isometry3d& worldFromModel,
+            const AdaptiveMeshOptions& options)
+        {
+            std::uint64_t hash = 1469598103934665603ULL;
+            hashValue(hash, kAdaptiveMeshCacheVersion);
+            hashValue(hash, sourcePath.size());
+            hashBytes(hash, sourcePath.data(), sourcePath.size());
+            for(int row = 0; row < 4; ++row) {
+                for(int column = 0; column < 4; ++column) {
+                    hashValue(hash, worldFromModel.matrix()(row, column));
+                }
+            }
+            hashVector3(hash, options.axisOrigin);
+            hashVector3(hash, options.axisDirection);
+            hashVector2(hash, options.selectionMinimum);
+            hashVector2(hash, options.selectionMaximum);
+            hashValue(hash, options.simplificationPercent);
+            for(const Eigen::Vector2d& point : options.selectionPolygon) {
+                hashVector2(hash, point);
+            }
+            hashValue(hash, options.selectionPolygon.size());
+            hashMeshGeometry(hash, model);
             return hash;
         }
 
@@ -861,6 +869,90 @@ namespace robot_qt_viewer
             }
             stats.reachedTimeLimit = stats.reachedTimeLimit || initializationStopped;
             return stats;
+        }
+    }
+
+    std::uint64_t PaintingAnalysisMeshAdapter::meshFingerprint(const assetcore::ModelDesc& model,
+        const std::string& sourcePath, const Eigen::Isometry3d& worldFromModel)
+    {
+        std::uint64_t hash = 1469598103934665603ULL;
+        hashValue(hash, sourcePath.size());
+        hashBytes(hash, sourcePath.data(), sourcePath.size());
+        hashBytes(hash, worldFromModel.matrix().data(), 16 * sizeof(double));
+        hashMeshGeometry(hash, model);
+        return hash;
+    }
+
+    PaintingAnalysisMeshData PaintingAnalysisMeshAdapter::fromRemeshed(sprayworkpiece::WorkpieceModel workpiece,
+        const Eigen::Isometry3d& worldFromModel)
+    {
+        PaintingAnalysisMeshData mesh;
+        mesh.displayModel = std::make_shared<assetcore::ModelDesc>();
+        auto& subMesh = mesh.displayModel->subMeshes().emplace_back();
+        subMesh.name = workpiece.name;
+        auto& geometry = subMesh.geometry;
+        auto& binding = mesh.binding.sampleIndicesBySubMesh.emplace_back();
+        const auto modelFromWorld = worldFromModel.inverse();
+        geometry.positions.reserve(workpiece.samples.size());
+        geometry.normals.reserve(workpiece.samples.size());
+        binding.reserve(workpiece.samples.size());
+        for(const auto& sample : workpiece.samples) {
+            binding.push_back(geometry.positions.size());
+            geometry.positions.push_back((modelFromWorld * sample.position).cast<float>());
+            geometry.normals.push_back((modelFromWorld.linear() * sample.normal).cast<float>());
+        }
+        geometry.indices = workpiece.triangleIndices;
+        mesh.workpiece = std::move(workpiece);
+        return mesh;
+    }
+
+    void PaintingAnalysisMeshAdapter::writeBinaryStl(
+        const QString& path,
+        const sprayworkpiece::WorkpieceModel& workpiece,
+        const Eigen::Isometry3d& modelFromWorld)
+    {
+        const auto& indices = workpiece.triangleIndices;
+        const auto& samples = workpiece.samples;
+        const std::size_t triangleCount = indices.size() / 3;
+        if(triangleCount == 0 || indices.size() % 3 != 0 ||
+            triangleCount > std::numeric_limits<quint32>::max()) {
+            throw std::runtime_error("The model has no exportable STL triangle buffer.");
+        }
+
+        QSaveFile file(path);
+        if(!file.open(QIODevice::WriteOnly)) {
+            throw std::runtime_error(file.errorString().toStdString());
+        }
+
+        QDataStream stream(&file);
+        stream.setByteOrder(QDataStream::LittleEndian);
+        stream.setFloatingPointPrecision(QDataStream::SinglePrecision);
+        const QByteArray header = QByteArray("RWS model (mm)").leftJustified(80, '\0');
+        stream.writeRawData(header.constData(), header.size());
+        stream << static_cast<quint32>(triangleCount);
+        for(std::size_t offset = 0; offset < indices.size(); offset += 3) {
+            std::array<Eigen::Vector3f, 3> vertices;
+            for(std::size_t corner = 0; corner < vertices.size(); ++corner) {
+                const auto index = indices[offset + corner];
+                if(index >= samples.size()) {
+                    throw std::runtime_error("The model contains an invalid triangle index.");
+                }
+                vertices[corner] = (1000.0 * (modelFromWorld * samples[index].position)).cast<float>();
+                if(!vertices[corner].allFinite()) {
+                    throw std::runtime_error("The model contains a vertex outside the STL coordinate range.");
+                }
+            }
+            const Eigen::Vector3d edge1 = vertices[1].cast<double>() - vertices[0].cast<double>();
+            const Eigen::Vector3d edge2 = vertices[2].cast<double>() - vertices[0].cast<double>();
+            const Eigen::Vector3f normal = edge1.cross(edge2).normalized().cast<float>();
+            stream << normal.x() << normal.y() << normal.z();
+            for(const auto& vertex : vertices) {
+                stream << vertex.x() << vertex.y() << vertex.z();
+            }
+            stream << quint16(0);
+        }
+        if(stream.status() != QDataStream::Ok || !file.commit()) {
+            throw std::runtime_error(file.errorString().toStdString());
         }
     }
 

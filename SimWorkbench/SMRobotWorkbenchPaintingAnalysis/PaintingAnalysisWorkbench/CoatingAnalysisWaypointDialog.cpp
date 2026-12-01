@@ -62,8 +62,6 @@ namespace robot_qt_viewer
             .arg(rpyDegrees.x(), 0, 'f', 3)
             .arg(rpyDegrees.y(), 0, 'f', 3)
             .arg(rpyDegrees.z(), 0, 'f', 3);
-        text += QStringLiteral("Spray        : %1\n")
-            .arg(point.sprayEnabled ? QStringLiteral("On") : QStringLiteral("Off"));
         text += QStringLiteral("Process ID   : %1\n")
             .arg(point.processId.empty()
                 ? QStringLiteral("(none)")

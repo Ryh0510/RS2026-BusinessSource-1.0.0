@@ -593,7 +593,6 @@ namespace ModelTrajPlan
                 }
 
                 Eigen::Vector3d layerReference = point - layerCenters[layerIndex];
-                if (trajParams.offsetDistance < 0.0) layerReference = -layerReference;
                 const bool hasLayerReference = layerReference.allFinite() &&
                     layerReference.norm() > 1e-8;
                 double referenceDot = hasLayerReference
@@ -603,7 +602,6 @@ namespace ModelTrajPlan
                 // global fallback.  They do not contribute to the layer fit.
                 if (!hasLayerReference || std::abs(referenceDot) < referenceStrength) {
                     Eigen::Vector3d globalReference = point - modelCenter;
-                    if (trajParams.offsetDistance < 0.0) globalReference = -globalReference;
                     if (globalReference.allFinite() && globalReference.norm() > 1e-8) {
                         referenceDot = surfaceNormal.dot(globalReference.normalized());
                     }
@@ -641,21 +639,11 @@ namespace ModelTrajPlan
             const size_t upperIndexOffset = trajParams.z2Offset != 0.0 ? 1u : 0u;
             std::vector<Eigen::Vector3d> lowerBoundaryPoints;
             Eigen::Vector3d lowerToUpper = Eigen::Vector3d::Zero();
-            bool frontIsLower = true;
-            for (const auto& points : sampledPoints) {
-                if (points.size() <= lowerIndex + upperIndexOffset) continue;
-                frontIsLower = points[lowerIndex].squaredNorm() <=
-                    points[points.size() - 1u - upperIndexOffset].squaredNorm();
-                break;
-            }
             for (const auto& points : sampledPoints) {
                 if (points.size() <= lowerIndex + upperIndexOffset || lowerIndex >= points.size()) continue;
                 const size_t upperIndex = points.size() - 1u - upperIndexOffset;
-                const auto& lower = points[frontIsLower ? lowerIndex : upperIndex];
-                const auto& upper = points[frontIsLower ? upperIndex : lowerIndex];
-                if (!lower.allFinite() || !upper.allFinite()) continue;
-                lowerBoundaryPoints.push_back(lower);
-                const Eigen::Vector3d delta = upper - lower;
+                lowerBoundaryPoints.push_back(points[lowerIndex]);
+                const Eigen::Vector3d delta = points[upperIndex] - points[lowerIndex];
                 if (delta.allFinite() && delta.norm() > 1e-8) lowerToUpper += delta.normalized();
             }
             if (lowerBoundaryPoints.size() >= 3) {
@@ -699,6 +687,10 @@ namespace ModelTrajPlan
             }
 
             const std::vector<Eigen::Vector3d>& layerPoints = sampledPoints[trajectoryIndex];
+            const double layerDistance = trajectoryIndex < static_cast<int>(trajParams.layerSprayDistances.size()) &&
+                trajectoryIndex < static_cast<int>(trajParams.layerSprayDistanceFollowGlobal.size()) &&
+                !trajParams.layerSprayDistanceFollowGlobal[trajectoryIndex]
+                ? trajParams.layerSprayDistances[trajectoryIndex] : trajParams.offsetDistance;
             if (trajParams.previewFirstPoint && trajectoryIndex > 0) break;
 
             double meanNormalDeviation = 0.0;
@@ -816,36 +808,67 @@ namespace ModelTrajPlan
                     }
                 }
 
-                // 2. X uses the fixed lower-to-upper layer direction. The
-                // return stroke traverses points in reverse order, but its X
-                // axis intentionally remains aligned with the outward stroke.
+                // 2. X follows the first stroke from the chosen initial
+                // boundary. Layer storage order can oppose that stroke when
+                // the nearest endpoint is the supplied upper boundary.
+                // Keep this reference on return strokes as well.
                 Eigen::Vector3d xAxis = Eigen::Vector3d::UnitX();
                 if (trajParams.forwardDirectionMode == 2) {
                     xAxis = boundaryNormalTravel;
                 } else if (trajParams.forwardDirectionMode == 1) {
-                    xAxis = startFromUpper ? -globalTravel : globalTravel;
-                } else if (poseSourceIndex + 1 < layerPoints.size()) {
-                    xAxis = layerPoints[poseSourceIndex + 1] - layerPoints[poseSourceIndex];
-                } else if (poseSourceIndex > 0) {
-                    xAxis = layerPoints[poseSourceIndex] - layerPoints[poseSourceIndex - 1];
+                    xAxis = globalTravel;
+                } else if(pointIndex + 1 < layerPoints.size()) {
+                    xAxis = layerPoints[pointIndex + 1] - point;
+                } else if(pointIndex > 0) {
+                    xAxis = point - layerPoints[pointIndex - 1];
                 }
-                // A pose frame must be orthogonal: preserve the part of the
-                // travel direction lying in the tangent plane.
-                xAxis -= surfaceNormal * xAxis.dot(surfaceNormal);
-                if(xAxis.norm() <= 1e-8) {
+                // Projected and average normals preserve Z and project the forward
+                // reference when needed to build an orthonormal frame.
+                const bool projectForward = trajParams.forwardDirectionMode == 0 ||
+                    trajParams.normalDirectionMode == 1 || trajParams.normalDirectionMode == 2;
+                if (projectForward) {
+                    xAxis -= surfaceNormal * xAxis.dot(surfaceNormal);
+                }
+                if (projectForward && xAxis.norm() <= 1e-8) {
                     const Eigen::Vector3d referenceAxis =
                         std::abs(surfaceNormal.z()) < 0.9
                         ? Eigen::Vector3d::UnitZ() : Eigen::Vector3d::UnitY();
                     xAxis = referenceAxis.cross(surfaceNormal);
                 }
-                xAxis.normalize();
-                Eigen::Vector3d yAxis = surfaceNormal.cross(xAxis).normalized();
+                if (xAxis.norm() > 1e-8) xAxis.normalize();
+                if(startFromUpper && trajParams.forwardDirectionMode != 2) xAxis = -xAxis;
+                Eigen::Vector3d yAxis = surfaceNormal.cross(xAxis);
+                if (yAxis.norm() <= 1e-8) {
+                    const Eigen::Vector3d fallback = std::abs(surfaceNormal.z()) < 0.9
+                        ? Eigen::Vector3d::UnitZ() : Eigen::Vector3d::UnitY();
+                    yAxis = surfaceNormal.cross(fallback);
+                }
+                yAxis.normalize();
 
                 // 5. The tool position is offset opposite to its pose normal.
                 // The distance sign has already selected the normal direction
                 // above, so use only its magnitude here.
-                Eigen::Vector3d offsetPos = point - surfaceNormal *
-                    std::abs(trajParams.offsetDistance);
+                // Keep the configured distance signed.  The surface point is
+                // the fixed spray target; the TCP is placed on the normal at
+                // the requested signed distance from that target.
+                const size_t lowerBoundaryIndex = trajParams.z1Offset != 0.0 ? 1u : 0u;
+                const size_t upperBoundaryIndex = layerPoints.size() - 1u -
+                    (trajParams.z2Offset != 0.0 ? 1u : 0u);
+                // Physical boundary points override the layer distance.  A
+                // boundary that still follows the global value uses the
+                // global distance; a detached boundary keeps its own signed
+                // value.  The sign only moves TCP along the fixed normal and
+                // never flips the normal/orientation itself.
+                double pointDistance = layerDistance;
+                if (pointIndex == lowerBoundaryIndex) {
+                    pointDistance = trajParams.lowerBoundaryFollowGlobalSprayDistance
+                        ? trajParams.offsetDistance : trajParams.lowerBoundarySprayDistance;
+                } else if (pointIndex == upperBoundaryIndex) {
+                    pointDistance = trajParams.upperBoundaryFollowGlobalSprayDistance
+                        ? trajParams.offsetDistance : trajParams.upperBoundarySprayDistance;
+                }
+                if (!std::isfinite(pointDistance)) return false;
+                Eigen::Vector3d offsetPos = point - surfaceNormal * pointDistance;
                 Eigen::Vector3d zAxis = surfaceNormal;
 
                 // 6. Build the right-handed frame: X follows travel, Z is
@@ -869,17 +892,12 @@ namespace ModelTrajPlan
 
                 trajPoint.velocity = trajParams.normalVelocity;
                 trajPoint.acceleration = trajParams.acceleration;
-                const size_t lowerBoundaryIndex = trajParams.z1Offset != 0.0 ? 1u : 0u;
-                const size_t upperBoundaryIndex = layerPoints.size() - 1u -
-                    (trajParams.z2Offset != 0.0 ? 1u : 0u);
                 const bool offsetPoint = (pointIndex == 0 && trajParams.z1Offset != 0.0) ||
                     (pointIndex + 1 == layerPoints.size() && trajParams.z2Offset != 0.0);
                 trajPoint.point_type = offsetPoint ? 2 :
                     (pointIndex == lowerBoundaryIndex || pointIndex == upperBoundaryIndex ? 1 : 0);
-                // spray_distance is a physical nozzle-to-surface length. The
-                // offset sign selects the pose direction, never a negative
-                // propagation distance for the thickness model.
-                trajPoint.spray_distance = std::abs(trajParams.offsetDistance);
+                // Preserve the signed TCP-to-target distance in metadata.
+                trajPoint.spray_distance = pointDistance;
 
                 // Write indices
                 trajPoint.trajectory_index = trajectoryIndex;
@@ -960,7 +978,7 @@ namespace ModelTrajPlan
                 const bool normalOffset = isLower ? trajParams.lowerTransitionNormalOffset : trajParams.upperTransitionNormalOffset;
                 const bool followDistance = isLower ? trajParams.lowerTransitionFollowSprayDistance : trajParams.upperTransitionFollowSprayDistance;
                 const double customDistance = isLower ? trajParams.lowerTransitionSprayDistance : trajParams.upperTransitionSprayDistance;
-                const double distance = normalOffset ? std::abs(followDistance ? trajParams.offsetDistance : customDistance) : 0.0;
+                const double distance = normalOffset ? (followDistance ? trajParams.offsetDistance : customDistance) : 0.0;
                 if(!std::isfinite(distance)) return false;
                 position -= distance * rotation.col(2);
                 point.pose.block<3, 3>(0, 0) = rotation;

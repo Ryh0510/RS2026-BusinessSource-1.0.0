@@ -1,3 +1,4 @@
+#include <NativePlanning/MotionPlanningCore/ModelJointCoupling.h>
 #include "CalibrationTranslationModuleController.h"
 
 #include "RobotQtViewerDocumentContext.h"
@@ -192,7 +193,7 @@ namespace smrobot::workbench::spray::translation
             stream << std::fixed << std::setprecision(6);
             for(std::size_t index = 0; index < request.commands.size(); ++index) {
                 const post_model::MotionCommand& command = request.commands[index];
-                stream << (command.type == post_model::MotionType::Joint ? "MoveJ" : "MoveL")
+                stream << (index == 0 || command.type == post_model::MotionType::Joint ? "MoveJ" : "MoveL")
                     << " P" << (index + 1) << "  joints(deg)={";
                 for(std::size_t joint = 0; joint < command.jointsDegrees.size(); ++joint) {
                     if(joint > 0) stream << ", ";
@@ -488,6 +489,7 @@ namespace smrobot::workbench::spray::translation
                 robotDesc->sourceModelIndex,
                 simulation_project::AssetResolver::urdfPackageRootsForReference(
                     resolveContext, robotDesc->sourcePath));
+            auto coupling=rws_native_planning::ModelJointCoupling::load(robotModel,robotPath);
             const std::vector<std::string> jointNames = sixAxisJointNames(robotModel);
             if(jointNames.size() != 6) {
                 throw std::runtime_error(
@@ -507,7 +509,7 @@ namespace smrobot::workbench::spray::translation
             robotinstance::RobotInstance initialRobot(robotModel, "post_processing_seed");
             initialRobot.setBaseTransform(Eigen::Isometry3d::Identity());
             initialRobot.setJoints(seed);
-            initialRobot.update();
+            rws_native_planning::ModelJointCoupling::update(initialRobot);
             const Eigen::Isometry3d initialBaseFromTcp =
                 initialRobot.getLinkTransform(tool.tcpLinkName) * tool.linkFromTcp;
 

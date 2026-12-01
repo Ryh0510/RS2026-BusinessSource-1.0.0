@@ -37,8 +37,10 @@ namespace robot_qt_viewer
 
     signals:
         void waypointInfoRequested(int index);
+        void projectTrajectoryEnabled(const QString& id);
         void modelVisibilityToggleRequested(const QString& objectId);
         void modelSetAsWorkpiece(const QString& objectId);
+        void modelExportRequested(const QString& modelId);
         void thicknessClearRequested();
 
     private:

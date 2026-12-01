@@ -3,6 +3,9 @@
 ##########################################################################
 cmake_minimum_required( VERSION 3.20 )
 
+# Match the remesher kernel configuration before optional libigl discovery.
+set(CGAL_DISABLE_GMP ON)
+
 ##########################################################################
 # Package ${PACKAGE_NAME}
 ##########################################################################

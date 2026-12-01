@@ -1,3 +1,4 @@
+#include "NativeRunWorkbenchLifecycle.h"
 #include "RobotRunWorkbenchLifecycle.h"
 
 #include "MotionControlModuleController.h"
@@ -232,6 +233,8 @@ namespace robot_qt_viewer
                { robotQtViewerWorkbenchId(RobotQtViewerWorkbenchKind::Browse) }))) {
             return false;
         }
+        if(!registerCollisionOptimizationWorkbench(catalog, packageId) ||
+            !registerNativeRunWorkbenchContribution(catalog)) return false;
         return catalog.registerFeature(makeRobotQtViewerWorkbenchFeature(
             QStringLiteral("smrobot.feature.robot-run"),
             QStringLiteral("Robot Run"),

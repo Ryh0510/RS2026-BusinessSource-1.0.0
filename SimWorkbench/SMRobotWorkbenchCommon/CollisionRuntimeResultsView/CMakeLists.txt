@@ -13,6 +13,10 @@ set(SOURCES
     CollisionResultsViewModel.h
     CollisionResultsWidget.cpp
     CollisionResultsWidget.h
+    RoboguideCommunicationDialog.cpp
+    RoboguideCommunicationDialog.h
+    RoboguideCaptureCsv.h
+    RoboguideCapturePreview.h
 )
 
 add_library(${TARGET_NAME} STATIC ${SOURCES})
@@ -69,4 +73,12 @@ if(ExportPacakge${PACKAGE_NAME})
         PACKAGE_NAME ${PACKAGE_NAME}
         PACKAGE_INTERFACE_HEADERS ${${TARGET_NAME}_INSTALL_HEADER_STAGING_DIR}
     )
+endif()
+
+if(MSVC)
+    target_compile_options(${TARGET_NAME} PRIVATE /utf-8)
+endif()
+
+if(BuildTests)
+    rs2026_add_test_unit(regression/RoboguideCapturePreviewTest)
 endif()

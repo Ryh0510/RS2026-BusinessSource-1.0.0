@@ -1,6 +1,7 @@
 #pragma once
 
 #include <RobotTrajectoryCore/RobotTrajectory.h>
+#include <SprayTrajectoryCore/FanucKinematics/FanucKinematicModel.h>
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
@@ -14,6 +15,14 @@ namespace spraytrajectory
     {
         Regular = 0,
         AirMove = 1
+    };
+
+    enum class TrajectoryKinematicMode
+    {
+        IdealLinear = 0,
+        CNTv1 = 1,
+        Fanuc8ms = CNTv1,
+        CNTv2 = 2
     };
 
     struct SprayProcessState
@@ -35,6 +44,14 @@ namespace spraytrajectory
         double velocity{ 0.0 };
         double acceleration{ 0.0 };
         SprayPathPointType pointType{ SprayPathPointType::Regular };
+        // Controller metadata for the move arriving at this target.
+        int cntValue{ 100 };
+        bool isFineTermination{ false };
+        int accPercent{ 100 };
+        bool isJointMove{ false };
+        bool hasExplicitCntValue{ false };
+        // PAQ column 11 identifies geometric boundary/transition points independently of gun state.
+        int sourcePointRole{ 0 };
     };
 
     struct SpraySegment
@@ -78,6 +95,13 @@ namespace spraytrajectory
         static std::vector<SprayTrajectorySample> sample(
             const SprayTrajectory& trajectory,
             double timeStep);
+
+        static std::vector<SprayTrajectorySample> sample(
+            const SprayTrajectory& trajectory,
+            double timeStep,
+            TrajectoryKinematicMode mode,
+            const FanucKinematicProfile& profile = FanucKinematicProfile::default10kgGunAcc100(),
+            const FanucCntV2Options& cntV2 = {});
 
         // Return the source trajectory points without resampling. This is the
         // stable counterpart to sample() for prediction paths that must retain

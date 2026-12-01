@@ -16,7 +16,11 @@
 
 namespace
 {
-    struct ViewState { glm::vec3 camera{0.0f}; bool cutaway = false; };
+    struct ViewState {
+        glm::vec3 camera{0.0f};
+        bool cutaway = false;
+        bool hidden = false;
+    };
 
     class EnvironmentNode final : public scenecore::SceneNode
     {
@@ -28,7 +32,7 @@ namespace
 
         void collect(scenecore::RenderQueue& queue) override
         {
-            if(!visible() || !model) return;
+            if(!visible() || !model || view->hidden) return;
             if(view->cutaway) {
                 if(part.role == ProjectSceneEnvironmentPartRole::Roof) return;
                 if(part.role == ProjectSceneEnvironmentPartRole::Wall) {
@@ -136,12 +140,12 @@ void ProjectSceneModelEnvironment::clear(scenecore::SceneGraph& graph)
     m_impl->count = 0;
 }
 
-void ProjectSceneModelEnvironment::withView(const glm::vec3& camera, bool cutaway,
+void ProjectSceneModelEnvironment::withView(const glm::vec3& camera, bool cutaway, bool hidden,
     const std::function<void()>& render)
 {
     const ViewState previous = m_impl->view;
     struct Restore { ViewState& target; ViewState saved; ~Restore() { target = saved; } } restore{m_impl->view, previous};
-    m_impl->view = {camera, cutaway};
+    m_impl->view = {camera, cutaway, hidden};
     render();
 }
 

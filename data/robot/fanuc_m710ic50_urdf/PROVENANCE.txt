@@ -1,0 +1,4 @@
+Optional FANUC controller-coordinate model and meshes from
+https://github.com/zhangshuang-create/RWS-2026/tree/ZS_Create/RWS/data/robot/fanuc_m710ic50_urdf
+Pinned commit: 659d65ef9c5b14c1600d05eacfe358516a966ec7
+The original local m710ic_50.urdf and all existing projects are preserved.

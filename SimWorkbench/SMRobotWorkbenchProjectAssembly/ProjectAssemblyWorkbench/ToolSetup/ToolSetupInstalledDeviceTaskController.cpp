@@ -2,6 +2,9 @@
 
 #include "RobotQtViewerDocumentContext.h"
 #include "RobotQtViewerDocumentController.h"
+#include "RobotQtViewerViewportPorts.h"
+#include "MountedToolConversion.h"
+#include "SceneEntitySemantics.h"
 #include "RobotQtViewerSelectionModel.h"
 #include "ToolAttachmentCommandController.h"
 #include "ToolSetupAppServices.h"
@@ -463,6 +466,8 @@ namespace robot_qt_viewer
 
         const std::string mountId = attachment->mountFrameId;
         const std::string assetId = attachment->assetId;
+        const auto* asset = findAttachmentAssetDesc(m_host.m_context.document(), assetId);
+        const bool singleTool = asset && attachmentRole(*asset) == "tool";
         const std::string attachmentName =
             attachment->name.empty() ? attachment->id : attachment->name;
         const QMessageBox::StandardButton choice = QMessageBox::question(
@@ -476,10 +481,21 @@ namespace robot_qt_viewer
             return;
         }
 
+        simulation_project::TransformDesc worldVisual;
+        if(singleTool) {
+            auto* viewport = m_host.m_context.assemblyViewport();
+            if(!viewport || !viewport->mountedToolWorldTransform(attachmentId, worldVisual)) {
+                emit m_host.statusMessageRequested(
+                    QStringLiteral("Cannot detach: current tool world pose is unavailable."), 5000);
+                return;
+            }
+        }
+
         const simulation_project::ProjectDocument previousDocument =
             m_host.m_context.document();
         const bool previousDirty = m_host.m_context.projectSession().isDirty();
         bool assetRemoved = false;
+        std::string detachedObjectId;
         const ProjectMutationResult mutationResult =
             m_host.m_context.documentController().mutateProject(
                 QStringLiteral("unbindMountedAttachment"),
@@ -492,13 +508,15 @@ namespace robot_qt_viewer
                     request.removeUnusedAsset = true;
                     simulation_project::ProjectAttachmentCommands commands(
                         service.document());
-                    const simulation_project::AttachmentUnbindResult commandResult =
-                        commands.unbindAttachment(request);
+                    const simulation_project::AttachmentUnbindResult commandResult = singleTool
+                        ? detachMountedTool(service.document(), attachmentId.toStdString(), worldVisual)
+                        : commands.unbindAttachment(request);
                     if(!commandResult.success) {
                         error = commandResult.message;
                         return false;
                     }
                     assetRemoved = commandResult.assetRemoved;
+                    detachedObjectId = commandResult.restoredSourceObjectId;
                     changed = commandResult.projectChanged;
                     return true;
                 });
@@ -532,7 +550,10 @@ namespace robot_qt_viewer
 
         const simulation_project::RobotMountDesc* mount =
             findRobotMountDesc(m_host.m_context.document(), mountId);
-        if(mount != nullptr) {
+        if(singleTool && !detachedObjectId.empty()) {
+            m_host.m_context.selectionModel().selectSceneObject(
+                QString::fromStdString(detachedObjectId), QStringLiteral("unbindMountedAttachment"));
+        } else if(mount != nullptr) {
             m_host.m_context.selectionModel().selectRobotMount(
                 QString::fromStdString(mount->robotId),
                 QString::fromStdString(mount->linkName),

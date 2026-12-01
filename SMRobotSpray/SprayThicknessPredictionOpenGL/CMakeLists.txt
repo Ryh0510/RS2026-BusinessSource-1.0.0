@@ -44,6 +44,7 @@ target_link_libraries(${TARGET_NAME}
 target_compile_features(${TARGET_NAME} PUBLIC cxx_std_17)
 
 if(BuildTests)
+    rs2026_add_test_unit(regression/FanucKinematicsTest)
     rs2026_add_test_unit(regression/PeriodicSectorReductionTest)
     rs2026_add_test_unit(regression/SpatialInfluenceFilteringTest)
 endif()

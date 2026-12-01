@@ -1,3 +1,9 @@
+#include <glad/glad.h>
+#include <QOpenGLContext>
+#include <QSurface>
+#include <QPainter>
+#include "TrajectoryFrameTransform.h"
+#include "SprayPreviewReferences.h"
 #include <QMenu>
 #include <QContextMenuEvent>
 #include "RobotViewport.h"
@@ -36,6 +42,38 @@
 
 namespace
 {
+    class ScopedViewportContext
+    {
+    public:
+        explicit ScopedViewportContext(QOpenGLWidget& widget) : m_widget(widget)
+        {
+            if(!widget.context() || !widget.isValid()) return;
+            auto* current=QOpenGLContext::currentContext();
+            if(current==widget.context()) { m_ready=true; return; }
+            m_previous=current;
+            m_previousSurface=current ? current->surface() : nullptr;
+            widget.makeCurrent();
+            m_acquired=QOpenGLContext::currentContext()==widget.context();
+            m_ready=m_acquired;
+        }
+
+        ~ScopedViewportContext()
+        {
+            if(m_acquired) m_widget.doneCurrent();
+            if(m_previous && m_previousSurface && QOpenGLContext::currentContext()!=m_previous)
+                m_previous->makeCurrent(m_previousSurface);
+        }
+
+        explicit operator bool() const { return m_ready; }
+
+    private:
+        QOpenGLWidget& m_widget;
+        QOpenGLContext* m_previous=nullptr;
+        QSurface* m_previousSurface=nullptr;
+        bool m_ready=false;
+        bool m_acquired=false;
+    };
+
     class CurrentContextGuard
     {
     public:
@@ -660,8 +698,13 @@ bool RobotViewport::setRobotJointValues(const QString& robotId,
 
 bool RobotViewport::setRobotJointValuesByDof(const std::vector<double>& values, QString* matchedRobotId)
 {
+    return setRobotControllerJointValuesByDof({}, values, matchedRobotId);
+}
+bool RobotViewport::setRobotControllerJointValuesByDof(const QString& preferredRobotId,
+    const std::vector<double>& values, QString* matchedRobotId)
+{
     std::string robotId;
-    if(m_scene == nullptr || !m_scene->setRobotJointValuesByDof(values, &robotId)) {
+    if(m_scene == nullptr || !m_scene->setRobotControllerJointValuesByDof(preferredRobotId.toStdString(), values, &robotId)) {
         if(matchedRobotId) matchedRobotId->clear();
         return false;
     }
@@ -976,6 +1019,11 @@ bool RobotViewport::applyUserCoordinateFrameDocument(const simulation_project::P
         makeCurrent();
         CurrentContextGuard contextGuard(*this);
         success=m_scene->applyUserCoordinateFrameDocument(document);
+        if(success) {
+            QString previewError;
+            if(!refreshStoredTrajectoryPreview(previewError))
+                LOG_WARNING("rs2026") << "Cannot refresh stored trajectory view: " << previewError.toStdString();
+        }
     }
     update();
     repaint();
@@ -985,6 +1033,7 @@ bool RobotViewport::applyUserCoordinateFrameDocument(const simulation_project::P
 bool RobotViewport::previewSprayDirection(const QJsonObject& trajectory, QString& error)
 {
     if(!m_scene){error="Scene unavailable";return false;}
+    if(m_freeformPlanningViewActive) return true;
     const auto points=trajectory.value("points").toArray();
     if(points.isEmpty()){m_scene->setSprayDirectionArrow({}, {},false);update();return true;}
     const auto point=points.first().toObject(),spray=point.value("spray").toObject();
@@ -1005,77 +1054,190 @@ bool RobotViewport::previewSprayDirection(const QJsonObject& trajectory, QString
         // A 150 mm direction glyph; never used as a physical spray distance.
         b=a+0.15*(rotation*direction);
     }
-    const auto frame=trajectory.value("frame").toString();
-    if(frame!="user" && frame!="world"){error="Invalid spray preview frame";return false;}
-    if(frame=="user") {
-        Eigen::Isometry3d world=Eigen::Isometry3d::Identity();
-        for(const auto& ext:runtimeDocumentSnapshot().extensions)if(ext.key=="rws.user_frame") {
-            const auto o=QJsonDocument::fromJson(QByteArray::fromStdString(ext.serializedPayload)).object();
-            world.translation()=Eigen::Vector3d(o.value("x").toDouble(),o.value("y").toDouble(),o.value("z").toDouble());
-            world.linear()=(Eigen::AngleAxisd(o.value("yaw").toDouble(),Eigen::Vector3d::UnitZ())*
-                Eigen::AngleAxisd(o.value("pitch").toDouble(),Eigen::Vector3d::UnitY())*
-                Eigen::AngleAxisd(o.value("roll").toDouble(),Eigen::Vector3d::UnitX())).toRotationMatrix();
-        }
-        a=world*a;b=world*b;
-    }
+    Eigen::Isometry3d world;
+    if(!trajectoryWorldTransform(trajectory, world, error)) return false;
+    a=world*a;b=world*b;
     m_scene->setSprayDirectionArrow(a,b,true);update();return true;
 }
 
-bool RobotViewport::renderTrajectoryRecord(const QJsonObject& trajectory, QString& error)
+bool RobotViewport::renderTrajectoryRecord(const QJsonObject& input, QString& error)
 {
     if(!m_scene) { error="Scene unavailable"; return false; }
-    const auto points=trajectory.value("points").toArray();
-    const auto frame=trajectory.value("frame").toString();
-    if(points.isEmpty() || (frame!="world" && frame!="user")) {error="Invalid trajectory frame or points";return false;}
-    Eigen::Isometry3d world=Eigen::Isometry3d::Identity();
-    if(frame=="user") for(const auto& ext:runtimeDocumentSnapshot().extensions) if(ext.key=="rws.user_frame") {
-        const auto o=QJsonDocument::fromJson(QByteArray::fromStdString(ext.serializedPayload)).object();
-        world.translation()=Eigen::Vector3d(o.value("x").toDouble(),o.value("y").toDouble(),o.value("z").toDouble());
-        world.linear()=(Eigen::AngleAxisd(o.value("yaw").toDouble(),Eigen::Vector3d::UnitZ())*
-            Eigen::AngleAxisd(o.value("pitch").toDouble(),Eigen::Vector3d::UnitY())*
-            Eigen::AngleAxisd(o.value("roll").toDouble(),Eigen::Vector3d::UnitX())).toRotationMatrix();
+    const bool hidden = m_programTrajectoryHidden &&
+        input.value("library_id") == m_programTrajectoryPreview.value("library_id");
+    const bool display = !m_freeformPlanningViewActive && !hidden;
+    if(hidden) {
+        m_scene->setCoatingTrajectoryPreview({}, false, false, false);
+        m_scene->setSprayReferencePaths({}, {});
+        m_scene->setSprayDirectionArrow({}, {}, false);
     }
-    std::vector<ProjectScene::CoatingTrajectoryPreviewPoint> preview;
-    std::vector<Eigen::Vector3d> inputPoints,surfaceTargets;
-    for(const auto& value:points) {
-        const auto p=value.toObject(); const auto xyz=p.value("position_m").toArray(),q=p.value("quaternion_xyzw").toArray();
-        if(xyz.size()!=3 || q.size()!=4) {error="Invalid trajectory pose";return false;}
-        for(const auto& v:xyz) if(!v.isDouble() || !std::isfinite(v.toDouble())) {error="Invalid position";return false;}
-        for(const auto& v:q) if(!v.isDouble() || !std::isfinite(v.toDouble())) {error="Invalid rotation";return false;}
-        Eigen::Quaterniond rotation(q[3].toDouble(),q[0].toDouble(),q[1].toDouble(),q[2].toDouble());
-        if(std::abs(rotation.norm()-1)>1e-5) {error="Non-unit trajectory quaternion";return false;}
-        const Eigen::Vector3d position=world*Eigen::Vector3d(xyz[0].toDouble(),xyz[1].toDouble(),xyz[2].toDouble());
-        const Eigen::Matrix3d axes=world.linear()*rotation.toRotationMatrix();
-        const auto spray=p.value("spray").toObject();
-        if(!spray.isEmpty()) {
-            auto input=spray.value("source_position_mm").toArray();
-            if(input.isEmpty())input=spray.value("original_tcp_position_mm").toArray();
-            const auto target=spray.value("target_mm").toArray();
-            if(input.size()!=3 || target.size()!=3){error="Invalid spray reference points";return false;}
-            Eigen::Vector3d inputPoint,targetPoint;
-            for(int j=0;j<3;++j){
-                if(!input[j].isDouble() || !target[j].isDouble() || !std::isfinite(input[j].toDouble()) || !std::isfinite(target[j].toDouble())){error="Invalid spray reference values";return false;}
-                inputPoint[j]=input[j].toDouble()/1000;targetPoint[j]=target[j].toDouble()/1000;
-            }
-            inputPoints.push_back(world*inputPoint);
-            if(p.value("point_type").toInt()!=2)surfaceTargets.push_back(world*targetPoint);
+    if(display) m_coatingTrajectoryPreviewOwned = false;
+    auto trajectory=input;
+    if(input.value("library_id")==m_programTrajectoryPreview.value("library_id") &&
+            input.value("capture_show_speed")==m_programTrajectoryPreview.value("capture_show_speed") &&
+        input.value("points")==m_programTrajectoryPreview.value("points") &&
+        input.value("spray")==m_programTrajectoryPreview.value("spray") &&
+        input.value("frame")==m_programTrajectoryPreview.value("frame") &&
+        input.value("workpiece_id")==m_programTrajectoryPreview.value("workpiece_id")) trajectory=m_programTrajectoryPreview;
+    const auto sourcePoints=trajectory.value("points").toArray();
+    if(trajectory.value("collision_spray_preview").toBool()) {
+        m_scene->setCoatingTrajectoryPreview({}, false, false, false);
+        m_scene->setSprayReferencePaths({}, {});
+        if(!display) {
+            m_scene->setCollisionSprayPreview({}, {}, false, false, false, false);
+            return true;
         }
+        Eigen::Isometry3d world;
+        if(!trajectoryWorldTransform(trajectory, world, error)) return false;
+        const Eigen::Vector3d gap = Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN());
+        std::vector<Eigen::Vector3d> targets, tcp;
+        targets.reserve(sourcePoints.size());
+        tcp.reserve(sourcePoints.size());
+        for(const auto& value : sourcePoints) {
+            const auto point = value.toObject();
+            Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+            if(!robot_qt_viewer::trajectoryPointWorldPose(point, world, pose)) {
+                error = tr("Invalid collision spray preview pose.");
+                return false;
+            }
+            if(point.value("starts_new_segment").toBool()) {
+                targets.push_back(gap);
+                tcp.push_back(gap);
+            }
+            tcp.push_back(pose.translation());
+            const auto target = point.value("surface_target_mm").toArray();
+            if(spray_preview::vector3(target)) {
+                targets.push_back(world * Eigen::Vector3d(target[0].toDouble() / 1000.0,
+                    target[1].toDouble() / 1000.0, target[2].toDouble() / 1000.0));
+            } else {
+                targets.push_back(gap);
+            }
+        }
+        const auto layers = trajectory.value("preview_layers").toObject();
+        m_scene->setCollisionSprayPreview(targets, tcp, layers.value("surface_points").toBool(),
+            layers.value("surface_line").toBool(), layers.value("tcp_points").toBool(), layers.value("tcp_line").toBool());
+        return true;
+    }
+    m_scene->setCollisionSprayPreview({}, {}, false, false, false, false);
+    const auto points=trajectory.contains("cnt_preview_points")?trajectory.value("cnt_preview_points").toArray():sourcePoints;
+    const auto frame=trajectory.value("frame").toString();
+    if(points.isEmpty() || (frame!="world" && frame!="user" && frame!="workpiece")) {error="Invalid trajectory frame or points";return false;}
+    Eigen::Isometry3d world;
+    if(!trajectoryWorldTransform(trajectory, world, error)) return false;
+    const auto spraySettings=trajectory.value("spray").toObject();
+    const bool firstHit=spraySettings.value("distance_source").toString()=="workpiece_first_hit";
+    const bool negative=spraySettings.value("axis").toString()=="-z";
+    std::vector<ProjectScene::CoatingTrajectoryPreviewPoint> preview;
+    std::vector<Eigen::Vector3d> inputPoints,surfaceTargets,origins,directions;
+    const auto pose=[&](const QJsonObject& p,Eigen::Vector3d& position,Eigen::Matrix3d& axes) {
+        Eigen::Isometry3d worldPose = Eigen::Isometry3d::Identity();
+        if(!robot_qt_viewer::trajectoryPointWorldPose(p, world, worldPose)) return false;
+        position = worldPose.translation();
+        axes = worldPose.linear();
+        return true;
+    };
+    Eigen::Vector3d previousCapturePosition;
+    bool hasPreviousCapturePosition = false;
+    double previousCaptureTime = std::numeric_limits<double>::quiet_NaN();
+    double previousCaptureSpeed = -1.0;
+    bool previousSpeedApproximate = false;
+    const bool capture = trajectory.value("format").toString() == "capture";
+    const bool colorCaptureSpeed = trajectory.value("capture_show_speed").toBool();
+    const double maximumCaptureSpeed = trajectory.value("capture_max_speed_mm_s").toDouble();
+    for(const auto& value:points) {
+        const auto p=value.toObject();Eigen::Vector3d position;Eigen::Matrix3d axes;
+        if(!pose(p,position,axes)){error="Invalid trajectory pose";return false;}
         ProjectScene::CoatingTrajectoryPreviewPoint point;
         point.positionX=position.x();point.positionY=position.y();point.positionZ=position.z();
+        point.startsNewSegment = p.value("starts_new_segment").toBool();
         point.frameXAxisX=axes(0,0);point.frameXAxisY=axes(1,0);point.frameXAxisZ=axes(2,0);
         point.frameYAxisX=axes(0,1);point.frameYAxisY=axes(1,1);point.frameYAxisZ=axes(2,1);
         point.frameZAxisX=axes(0,2);point.frameZAxisY=axes(1,2);point.frameZAxisZ=axes(2,2);
-        point.directionX=axes(0,2);point.directionY=axes(1,2);point.directionZ=axes(2,2);preview.push_back(point);
+        const int axis=firstHit?(negative?5:4):p.value("spray_axis").toInt(negative?5:4);
+        const int column=axis<2?0:axis<4?1:2;const double sign=axis%2?-1.0:1.0;
+        point.directionX=sign*axes(0,column);point.directionY=sign*axes(1,column);point.directionZ=sign*axes(2,column);
+        point.captureLabelX = point.positionX;
+        point.captureLabelY = point.positionY;
+        point.captureLabelZ = point.positionZ;
+        if (capture || colorCaptureSpeed) {
+            const double time = p.value("capture_time_from_task_start_s").toDouble(
+                std::numeric_limits<double>::quiet_NaN());
+            const double speed = p.value("capture_speed_mm_s").toDouble(-1.0);
+            point.captureSpeedSamePoll = p.value("capture_speed_same_poll").toBool();
+            point.captureSpeedMmS = speed;
+            if (colorCaptureSpeed)
+                point.captureSpeedRatio = speed < 0 ? -1.f : maximumCaptureSpeed > 0
+                    ? float(std::clamp(speed/maximumCaptureSpeed,0.0,1.0)) : 0.f;
+            if (hasPreviousCapturePosition && !point.startsNewSegment && speed >= 0) {
+                const Eigen::Vector3d midpoint = (previousCapturePosition + position) * 0.5;
+                point.captureLabelX = midpoint.x();
+                point.captureLabelY = midpoint.y();
+                point.captureLabelZ = midpoint.z();
+                if (time > previousCaptureTime && previousCaptureSpeed >= 0) {
+                    point.captureAccelerationMps2 = (speed - previousCaptureSpeed) /
+                        ((time - previousCaptureTime) * 1000.0);
+                    point.captureAccelerationApproximate = point.captureSpeedSamePoll || previousSpeedApproximate;
+                }
+            }
+            previousCaptureTime = time;
+            previousCaptureSpeed = speed;
+            previousSpeedApproximate = point.captureSpeedSamePoll;
+        }
+        previousCapturePosition = position;
+        hasPreviousCapturePosition = true;
+        point.sprayEnabled=p.value("spray_enabled").toBool(true);preview.push_back(point);
     }
+    // Project the original source poses; dense CNT preview samples only draw the white TCP curve.
+    for(const auto& value:sourcePoints) {
+        const auto p=value.toObject();Eigen::Vector3d position;Eigen::Matrix3d axes;
+        if(!pose(p,position,axes)){error="Invalid trajectory reference pose";return false;}
+        const bool drawsTarget = p.value("spray_enabled").toBool(true) &&
+            p.value("point_type").toInt() != 2;
+        if(firstHit) {
+            if(drawsTarget) {
+                origins.push_back(position);
+                directions.push_back((negative ? -1.0 : 1.0) * axes.col(2));
+            }
+            continue;
+        }
+        const auto plannedTarget = p.value("preview_surface_target_m").toArray();
+        if(trajectory.value("producer") == "freeform" && spray_preview::vector3(plannedTarget)) {
+            if(drawsTarget) surfaceTargets.push_back(world * Eigen::Vector3d(
+                plannedTarget[0].toDouble(), plannedTarget[1].toDouble(), plannedTarget[2].toDouble()));
+            continue;
+        }
+        if(p.value("spray").toObject().isEmpty())continue;
+        QJsonArray inputReference,target;
+        if(!spray_preview::references(p,inputReference,target,error))return false;
+        if(inputReference.size()==3)inputPoints.push_back(world*Eigen::Vector3d(inputReference[0].toDouble()/1000,inputReference[1].toDouble()/1000,inputReference[2].toDouble()/1000));
+        if(drawsTarget && target.size()==3)
+            surfaceTargets.push_back(world*Eigen::Vector3d(target[0].toDouble()/1000,target[1].toDouble()/1000,target[2].toDouble()/1000));
+    }
+    if(!display) return true;
     m_scene->setCoatingTrajectoryPreview(preview,true,true,false);
+    if(firstHit) {
+        const auto hits=m_scene->workpieceSprayHits(origins,directions,trajectory.value("workpiece_id").toString().toStdString());
+        for(const auto& hit:hits)if(hit.allFinite())surfaceTargets.push_back(hit);
+        if(input.value("direction_selection_preview").toBool() && !origins.empty())m_scene->setSprayDirectionArrow(origins.front(),
+            !hits.empty() && hits.front().allFinite()?hits.front():Eigen::Vector3d(origins.front()+.15*directions.front()),true);
+        else m_scene->setSprayDirectionArrow({}, {},false);
+        setProperty("programTrajectoryPreviewReport",QJsonDocument(QJsonObject{
+            {"library_id",trajectory.value("library_id")},{"axis",spraySettings.value("axis")},
+            {"source_points",sourcePoints.size()},{"preview_points",int(preview.size())},
+            {"hits",int(surfaceTargets.size())},{"misses",int(origins.size()-surfaceTargets.size())},
+            {"blended_corners",trajectory.value("cnt_blended_corners")}}).toJson(QJsonDocument::Compact));
+    }
     m_scene->setSprayReferencePaths(inputPoints,surfaceTargets);
-    return previewSprayDirection(trajectory,error);
+    if(firstHit){update();return true;}
+    if(input.value("direction_selection_preview").toBool()) return previewSprayDirection(trajectory,error);
+    m_scene->setSprayDirectionArrow({}, {},false);return true;
 }
 
-bool RobotViewport::loadTrajectoryRecord(const QJsonObject& input, QString& error)
+bool RobotViewport::loadTrajectoryRecord(const QJsonObject& input, QString& error, bool show)
 {
     // Validate before replacing the current preview; records are embedded in the project.
-    if(!renderTrajectoryRecord(input,error)) return false;
+    if(show && !renderTrajectoryRecord(input,error)) return false;
+    if(!show && input.value("points").toArray().isEmpty()){error="Empty stored trajectory";return false;}
     auto trajectory=input;
     QString id=trajectory.value("library_id").toString();
     if(id.isEmpty()) id=QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -1088,16 +1250,25 @@ bool RobotViewport::loadTrajectoryRecord(const QJsonObject& input, QString& erro
         if(it==document.extensions.end()) document.extensions.push_back(ext);else *it=ext;
     };
     upsert("rws.trajectory."+id.toStdString(),trajectory);
-    upsert("rws.active_trajectory",QJsonObject{{"id",id}});
+    if(show)upsert("rws.active_trajectory",QJsonObject{{"id",id}});
     if(!applyUserCoordinateFrameDocument(document)) {error="Unable to retain trajectory";return false;}
     return true;
 }
 
 bool RobotViewport::showStoredTrajectory(const QString& id, QString& error)
 {
-    for(const auto& ext:runtimeDocumentSnapshot().extensions) if(ext.key=="rws.trajectory."+id.toStdString())
-        return loadTrajectoryRecord(QJsonDocument::fromJson(QByteArray::fromStdString(ext.serializedPayload)).object(),error);
-    error="Trajectory not found";return false;
+    auto document=runtimeDocumentSnapshot();
+    if(id.isEmpty() || std::none_of(document.extensions.begin(),document.extensions.end(),
+        [&](const auto& ext){return ext.key=="rws.trajectory."+id.toStdString();})) {error="Trajectory not found";return false;}
+    const auto state=QJsonDocument(QJsonObject{{"id",id}}).toJson(QJsonDocument::Compact).toStdString();
+    const auto active=std::find_if(document.extensions.begin(),document.extensions.end(),
+        [](const auto& ext){return ext.key=="rws.active_trajectory";});
+    if(active==document.extensions.end()) {
+        simulation_project::ProjectExtensionDesc extension;extension.key="rws.active_trajectory";extension.version=1;extension.serializedPayload=state;
+        document.extensions.push_back(extension);
+    } else active->serializedPayload=state;
+    if(!applyUserCoordinateFrameDocument(document)) {error="Unable to show trajectory";return false;}
+    return true;
 }
 
 bool RobotViewport::deleteStoredTrajectory(const QString& id, QString& error)
@@ -1116,7 +1287,7 @@ bool RobotViewport::deleteStoredTrajectory(const QString& id, QString& error)
         active=active || matches;return matches;
     }),document.extensions.end());
     if(!applyUserCoordinateFrameDocument(document)) {error="Unable to delete trajectory";return false;}
-    if(active && m_scene) {m_scene->setCoatingTrajectoryPreview({},false,false,false);m_scene->setSprayDirectionArrow({}, {},false);}
+    if(active) return showProgramTrajectory({}, error);
     update();return true;
 }
 
@@ -1763,6 +1934,7 @@ bool RobotViewport::initializeSceneWithCurrentContext(bool releaseContext)
     try {
         ok = m_scene->initialize();
         if(ok) {
+            m_scene->setNativePlanningPresentation(m_nativePlanningPresentation);
             std::string environmentError;
             if(!m_scene->setEnvironmentSelection(m_environmentSelection, &environmentError)) {
                 m_lastError = QString::fromUtf8(environmentError.c_str());
@@ -1947,6 +2119,11 @@ void RobotViewport::paintGL()
     if(previewValid) {
         m_scene->setRobotJointValues(m_sdkPreviewRobot,m_sdkPreviewNames,previewOriginal);
         m_scene->refreshCollisionPresentation(false);
+    }
+    if(m_runKinematicsActive && (m_runSpeedLabelsVisible || m_runAccelerationLabelsVisible)) {
+        QPainter painter(this);
+        m_scene->drawTrajectoryKinematicsLabels(painter, width(), height(),
+            m_runSpeedLabelsVisible, m_runAccelerationLabelsVisible, &m_predictedKinematicsLabels);
     }
     m_renderedFrameTicket = frameTicket;
     const double renderMs = elapsedMilliseconds(renderStart);
@@ -2594,23 +2771,32 @@ void RobotViewport::setCoatingTrajectoryPreview(
     const std::vector<ProjectScene::CoatingTrajectoryPreviewPoint>& points,
     bool visible,
     bool showTrajectoryLines,
-    bool showSprayPointFrames)
+    bool showSprayPointFrames,
+    bool showTcpPoints)
 {
     if(m_scene == nullptr) {
         return;
+    }
+    m_coatingTrajectoryPreviewOwned = !points.empty() && points.front().hasTcpPoint;
+    if(m_coatingTrajectoryPreviewOwned) {
+        m_scene->setCollisionSprayPreview({}, {}, false, false, false, false);
+        m_scene->setSprayReferencePaths({}, {});
+        m_scene->setSprayDirectionArrow({}, {}, false);
     }
     m_scene->setCoatingTrajectoryPreview(
         points,
         visible,
         showTrajectoryLines,
-        showSprayPointFrames);
+        showSprayPointFrames,
+        showTcpPoints);
     update();
 }
 
 bool RobotViewport::setCoatingTrajectoryPreviewVisible(
     bool visible,
     bool showTrajectoryLines,
-    bool showSprayPointFrames)
+    bool showSprayPointFrames,
+    bool showTcpPoints)
 {
     if(m_scene == nullptr) {
         return false;
@@ -2618,7 +2804,8 @@ bool RobotViewport::setCoatingTrajectoryPreviewVisible(
     const bool ok = m_scene->setCoatingTrajectoryPreviewVisible(
         visible,
         showTrajectoryLines,
-        showSprayPointFrames);
+        showSprayPointFrames,
+        showTcpPoints);
     update();
     return ok;
 }
@@ -2712,3 +2899,380 @@ void RobotViewport::contextMenuEvent(QContextMenuEvent* event)
 }
 
 void RobotViewport::setTrajectoryHighlightRange(int first,int last) { if(m_scene) m_scene->setTrajectoryHighlightRange(first,last); update(); }
+
+void RobotViewport::appendEndEffectorTraceJointPath(const QString& robotId,
+    const std::vector<std::string>& jointNames, const std::vector<std::vector<double>>& samples)
+{
+    if(m_scene) { m_scene->appendEndEffectorTraceJointPath(robotId.toStdString(),jointNames,samples); update(); }
+}
+
+bool RobotViewport::applyToolTcpDocument(const simulation_project::ProjectDocument& document)
+{
+    if(!m_scene || !m_scene->isInitialized()) return false;
+    auto live = runtimeDocumentSnapshot();
+    live.attachmentAssets = document.attachmentAssets;
+    live.mountedAttachments = document.mountedAttachments;
+    for(auto& object : live.objects) {
+        const auto saved = std::find_if(document.objects.begin(),document.objects.end(),
+            [&](const auto& other){return other.id==object.id;});
+        if(saved!=document.objects.end()) object.objectType=saved->objectType;
+    }
+    const auto isTcpState = [](const auto& ext) {
+        return ext.key.rfind("rws.tcp.",0)==0 || ext.key.rfind("rws.frame.tooltcp:",0)==0 || ext.key.rfind("rws.frame.tcp:",0)==0;
+    };
+    live.extensions.erase(std::remove_if(live.extensions.begin(),live.extensions.end(),isTcpState),live.extensions.end());
+    std::copy_if(document.extensions.begin(),document.extensions.end(),std::back_inserter(live.extensions),isTcpState);
+    if(!m_scene->applyToolTcpDocument(live)) return false;
+    update();
+    return true;
+}
+
+bool RobotViewport::applyTrajectoryMetadataDocument(const simulation_project::ProjectDocument& document)
+{
+    // Trajectory selection is not a placement edit. Preserve live objects, USER,
+    // joints and detector settings after turntable motion or a paused playback.
+    auto current=runtimeDocumentSnapshot();
+    current.extensions.erase(std::remove_if(current.extensions.begin(),current.extensions.end(),[](const auto& e) {
+        return e.key=="rws.active_trajectory" || e.key.rfind("rws.trajectory.",0)==0;
+    }),current.extensions.end());
+    for(const auto& e:document.extensions)
+        if(e.key=="rws.active_trajectory" || e.key.rfind("rws.trajectory.",0)==0)current.extensions.push_back(e);
+    return applyUserCoordinateFrameDocument(current);
+}
+
+void RobotViewport::clearToolTcpPreview()
+{
+    if(m_scene) m_scene->clearToolTcpPreview();
+    update();
+}
+
+QJsonObject RobotViewport::endEffectorTraceState() const
+{
+    if(!m_scene) return {{"enabled",false},{"available",false},{"error","Scene unavailable"}};
+    const auto s=m_scene->endEffectorTraceState();
+    return {{"enabled",s.enabled},{"robot_id",QString::fromStdString(s.robotId)},
+        {"point_count",double(s.pointCount)},{"revision",double(s.revision)},
+        {"available",true},{"valid",s.valid},{"source","RWS simulation FK"},
+        {"frame","world"},{"position_unit","m"}};
+}
+
+bool RobotViewport::hideStoredTrajectory(const QString& id, QString& error)
+{
+    auto document=runtimeDocumentSnapshot();
+    const auto key="rws.trajectory."+id.toStdString();
+    if(id.isEmpty() || std::none_of(document.extensions.begin(),document.extensions.end(),
+        [&](const auto& ext){return ext.key==key;})) {error="Trajectory not found";return false;}
+    bool active=false;
+    for(auto& ext:document.extensions) if(ext.key=="rws.active_trajectory") {
+        auto state=QJsonDocument::fromJson(QByteArray::fromStdString(ext.serializedPayload)).object();
+        if(state.value("id").toString()!=id) continue;
+        active=true;state["hidden"]=true;
+        ext.serializedPayload=QJsonDocument(state).toJson(QJsonDocument::Compact).toStdString();
+    }
+    if(!active) return true;
+    if(!applyUserCoordinateFrameDocument(document)) {error="Unable to hide trajectory";return false;}
+    if(m_scene) {m_scene->setCoatingTrajectoryPreview({},false,false,false);m_scene->setSprayDirectionArrow({}, {},false);}
+    update();return true;
+}
+
+bool RobotViewport::mountedToolWorldTransform(const QString& attachmentId,
+    simulation_project::TransformDesc& transform) const
+{
+    simulation_project::TransformDesc tcp;
+    return m_scene && m_scene->mountedAttachmentPoses(attachmentId.toStdString(), transform, tcp);
+}
+
+bool RobotViewport::previewProgramTrajectoryDirection(const QJsonObject& trajectory, QString& error)
+{
+    if(!m_scene) {error="Scene unavailable";return false;}
+    bool success=true;
+    if(trajectory.isEmpty()) {
+        if(!m_programTrajectoryPreview.isEmpty()) success=renderTrajectoryRecord(m_programTrajectoryPreview,error);
+        else m_scene->setCoatingTrajectoryPreview({},false,false,false);
+        m_scene->setSprayDirectionArrow({}, {},false);
+    } else {
+        auto preview=trajectory;preview["direction_selection_preview"]=true;
+        success=renderTrajectoryRecord(preview,error);
+    }
+    update();return success;
+}
+
+bool RobotViewport::previewWorkbenchTcpAxis(const QString& axis, const QString& robotId, QString& error)
+{
+    m_workbenchTcpAxis = axis;
+    m_workbenchTcpRobot = robotId;
+    const bool shown = updateWorkbenchTcpAxis(error);
+    if(!shown) m_workbenchTcpAxis.clear();
+    update();
+    return shown;
+}
+
+bool RobotViewport::refreshStoredTrajectoryPreview(QString& error, bool discardTransient)
+{
+    if(m_coatingTrajectoryPreviewOwned && !discardTransient) return true;
+    const auto document = runtimeDocumentSnapshot();
+    QJsonObject active;
+    for(const auto& extension : document.extensions) if(extension.key == "rws.active_trajectory")
+        active = QJsonDocument::fromJson(QByteArray::fromStdString(extension.serializedPayload)).object();
+    const auto id = active.value("id").toString();
+    if(!id.isEmpty() && id == m_programTrajectoryPreview.value("library_id").toString())
+        m_programTrajectoryHidden = active.value("hidden").toBool();
+    if(m_workbenchTrajectoryPreviewActive) {
+        // The current workbench owns the transient preview until it releases it.
+        // Reapply it after a scene/view rebuild without changing document selection.
+        m_programTrajectoryWorldValid = false;
+        if(m_scene && !m_programTrajectoryPreview.isEmpty()) {
+            QString previewError;
+            if(!renderTrajectoryRecord(m_programTrajectoryPreview, previewError))
+                m_scene->setCoatingTrajectoryPreview({}, false, false, false);
+        }
+        return true;
+    }
+    // Routine placement/metadata updates must preserve an unpersisted program
+    // preview that is following the live workpiece. Workbench exit discards it.
+    if(id.isEmpty()) return !discardTransient || showProgramTrajectory({}, error);
+    m_programTrajectoryHidden = active.value("hidden").toBool();
+    if(m_programTrajectoryHidden) {
+        showProgramTrajectory({}, error);
+        m_programTrajectoryHidden = true;
+        return true;
+    }
+    for(const auto& extension : document.extensions) if(extension.key == "rws.trajectory." + id.toStdString()) {
+        const auto record = QJsonDocument::fromJson(QByteArray::fromStdString(extension.serializedPayload)).object();
+        const auto owner = record.value("workpiece_id").toString();
+        if(!owner.isEmpty() && std::none_of(document.objects.begin(), document.objects.end(),
+            [&](const auto& object) { return object.id == owner.toStdString(); })) {
+            // Replacing/deleting a model must not let its old preview block scene updates.
+            return showProgramTrajectory({}, error);
+        }
+        // Keep paintGL's moving-frame cache on the selected stored trajectory.
+        // Otherwise an old program preview can overwrite the just-applied path.
+        auto selected = record;
+        if(record.value("library_id")==m_programTrajectoryPreview.value("library_id") &&
+            record.value("capture_show_speed")==m_programTrajectoryPreview.value("capture_show_speed") &&
+            record.value("points")==m_programTrajectoryPreview.value("points") &&
+            record.value("spray")==m_programTrajectoryPreview.value("spray") &&
+            record.value("frame")==m_programTrajectoryPreview.value("frame") &&
+            record.value("workpiece_id")==m_programTrajectoryPreview.value("workpiece_id"))
+            selected=m_programTrajectoryPreview;
+        return showProgramTrajectory(selected, error);
+    }
+    error = "Active trajectory no longer exists";
+    return false;
+}
+
+bool RobotViewport::sceneRobotVisible(const QString& robotId, bool& visible) const
+{
+    return m_scene && m_scene->sceneRobotVisible(robotId.toStdString(), visible);
+}
+
+void RobotViewport::setActiveCollisionDetectorOnly(bool enabled)
+{
+    if(m_scene != nullptr && m_scene->setActiveCollisionDetectorOnly(enabled)) {
+        update();
+    }
+}
+
+void RobotViewport::setCoatingWorkpieceView(const QString& objectId)
+{
+    if(m_scene && m_scene->setCoatingWorkpieceView(objectId.toStdString())) {
+        update();
+    }
+}
+
+void RobotViewport::setCollisionSprayCenter(const Eigen::Vector3d& position, bool visible)
+{
+    if(m_scene) m_scene->setCollisionSprayCenter(position, visible && m_workbenchTrajectoryPreviewActive && !m_freeformPlanningViewActive);
+    update();
+    update();
+}
+
+void RobotViewport::setFreeformPlanningViewActive(bool active)
+{
+    if(m_freeformPlanningViewActive == active) {
+        return;
+    }
+    m_freeformPlanningViewActive = active;
+    m_programTrajectoryWorldValid = false;
+    if(m_scene != nullptr) {
+        m_scene->setFreeformPlanningViewActive(active);
+        if(active) {
+            m_scene->setCoatingTrajectoryPreview({}, false, false, false);
+            setProperty("programTrajectoryPreviewReport", QByteArray());
+        } else {
+            QString error;
+            if(!refreshStoredTrajectoryPreview(error, true)) {
+                showProgramTrajectory({}, error);
+                LOG_WARNING("rs2026") << "Cannot restore program trajectory preview: " << error.toStdString();
+            }
+        }
+        update();
+    }
+}
+
+void RobotViewport::setPredictedTrajectoryKinematics(const QJsonArray& points)
+{
+    m_predictedKinematicsLabels.clear();
+    m_predictedKinematicsLabels.reserve(points.size());
+    for(const auto& value : points) {
+        const auto point = value.toArray();
+        if(point.size() != 5) continue;
+        ProjectScene::CoatingTrajectoryPreviewPoint label;
+        label.captureLabelX = point[0].toDouble();
+        label.captureLabelY = point[1].toDouble();
+        label.captureLabelZ = point[2].toDouble();
+        label.captureSpeedMmS = point[3].toDouble(-1.0);
+        label.captureAccelerationMps2 = point[4].toDouble(std::numeric_limits<double>::quiet_NaN());
+        m_predictedKinematicsLabels.push_back(label);
+    }
+    update();
+}
+
+void RobotViewport::setSelectedToolTcp(const QString& assetId, const QString& frameId)
+{
+    if(m_scene && m_scene->setSelectedToolTcp(assetId.toStdString(), frameId.toStdString())) {
+        update();
+    }
+}
+
+void RobotViewport::setToolTcpPreview(const QString& attachmentId,const simulation_project::TransformDesc& pose)
+{
+    if(!m_scene || !m_scene->isInitialized()) return;
+    m_scene->setToolTcpPreview(attachmentId.toStdString(),pose);
+    update();
+}
+
+void RobotViewport::setTrajectoryKinematicsVisibility(bool active, bool speed, bool acceleration)
+{
+    m_runKinematicsActive = active;
+    m_runSpeedLabelsVisible = speed;
+    m_runAccelerationLabelsVisible = acceleration;
+    update();
+}
+
+void RobotViewport::setVirtualBafflesVisible(bool visible)
+{
+    if(m_scene) m_scene->setVirtualBafflesVisible(visible);
+    update();
+}
+
+bool RobotViewport::setWorkbenchTrajectoryPreview(const QJsonObject& trajectory, bool active, QString& error)
+{
+    if(!active && !m_workbenchTrajectoryPreviewActive) return true;
+    m_workbenchTrajectoryPreviewActive = active;
+    if(active) return showProgramTrajectory(trajectory, error);
+    if(m_scene) {
+        m_scene->setCollisionSprayPreview({}, {}, false, false, false, false);
+        m_scene->setCollisionSprayCenter(Eigen::Vector3d::Zero(), false);
+    }
+    previewWorkbenchTcpAxis({}, {}, error);
+    if(refreshStoredTrajectoryPreview(error, true)) return true;
+    QString ignored;
+    showProgramTrajectory({}, ignored);
+    return false;
+}
+
+void RobotViewport::showCoatingContextMenu(const QPoint& globalPosition)
+{
+    QMenu menu(this);
+    emit coatingContextMenuRequested(&menu);
+    if(!menu.isEmpty()) {
+        menu.exec(globalPosition);
+    }
+}
+
+bool RobotViewport::showProgramTrajectory(const QJsonObject& trajectory, QString& error)
+{
+    if(trajectory.value("library_id") != m_programTrajectoryPreview.value("library_id"))
+        m_predictedKinematicsLabels.clear();
+    m_coatingTrajectoryPreviewOwned = false;
+    m_programTrajectoryHidden=trajectory.value("preserve_preview_visibility").toBool() && m_programTrajectoryHidden;
+    m_programTrajectoryPreview=trajectory;
+    m_programTrajectoryPreview.remove("preserve_preview_visibility");
+    m_programTrajectoryWorldValid=false;
+    if(trajectory.isEmpty()) {
+        if(m_scene) m_scene->setCollisionSprayPreview({}, {}, false, false, false, false);
+        if(m_scene)m_scene->setSprayDirectionArrow({}, {},false);
+        if(m_scene)m_scene->setCoatingTrajectoryPreview({},false,false,false);
+        setProperty("programTrajectoryPreviewReport",QByteArray());update();return true;
+    }
+    if(!renderTrajectoryRecord(trajectory,error)) {
+        if(m_scene) m_scene->setCollisionSprayPreview({}, {}, false, false, false, false);
+        m_programTrajectoryPreview={};
+        if(m_scene)m_scene->setCoatingTrajectoryPreview({},false,false,false);
+        update();return false;
+    }
+    if(m_programTrajectoryHidden && m_scene)m_scene->setCoatingTrajectoryPreview({},false,false,false);
+    update();return true;
+}
+
+std::vector<ProjectScene::CoatingTrajectoryPreviewPoint> RobotViewport::trajectoryPreviewPoints() const
+{
+    return m_scene ? m_scene->trajectoryPreviewPoints() : std::vector<ProjectScene::CoatingTrajectoryPreviewPoint>{};
+}
+
+bool RobotViewport::trajectoryWorldTransform(const QJsonObject& trajectory, Eigen::Isometry3d& world, QString& error) const
+{
+    return robot_qt_viewer::trajectoryWorldTransform(runtimeDocumentSnapshot(), trajectory, world, error);
+}
+
+bool RobotViewport::updateWorkbenchTcpAxis(QString& error)
+{
+    if(!m_scene) {
+        if(m_workbenchTcpAxis.isEmpty()) return true;
+        error = tr("The 3D scene is not ready.");
+        return false;
+    }
+    const auto clear = [&] { m_scene->setSprayDirectionArrow({}, {}, false, true); };
+    if(m_workbenchTcpAxis.isEmpty() || m_freeformPlanningViewActive || !m_workbenchTrajectoryPreviewActive) {
+        clear();
+        return true;
+    }
+    Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+    const auto points = m_programTrajectoryPreview.value("points").toArray();
+    if(points.isEmpty()) {
+        if(!m_scene->endEffectorWorldTransform(m_workbenchTcpRobot.toStdString(), pose)) {
+            clear();
+            error = tr("Select a trajectory or a robot with a TCP.");
+            return false;
+        }
+    } else {
+        Eigen::Isometry3d frame;
+        if(!trajectoryWorldTransform(m_programTrajectoryPreview, frame, error) ||
+            !robot_qt_viewer::trajectoryPointWorldPose(points.first().toObject(), frame, pose)) {
+            clear();
+            if(error.isEmpty()) error = tr("The first trajectory point has an invalid TCP pose.");
+            return false;
+        }
+    }
+    Eigen::Vector3d direction;
+    if(!robot_qt_viewer::trajectoryTcpAxisDirection(pose, m_workbenchTcpAxis, direction)) {
+        clear();
+        error = tr("Invalid local TCP axis.");
+        return false;
+    }
+    m_scene->setSprayDirectionArrow(pose.translation(), pose.translation() + 0.15 * direction, true, true);
+    return true;
+}
+
+std::string RobotViewport::virtualBaffleStatus()
+{
+    if(!m_scene || !m_scene->isInitialized() || !context() || !isValid())
+        throw std::runtime_error("Viewport scene or OpenGL context is not ready for baffle refresh");
+    ScopedViewportContext guard(*this);
+    if(!guard) throw std::runtime_error("Cannot bind viewport OpenGL context for baffle refresh");
+    return m_scene->virtualBaffleStatus();
+}
+
+bool RobotViewport::virtualBafflesVisible() const
+{
+    return m_scene != nullptr && m_scene->virtualBafflesVisible();
+}
+
+void RobotViewport::setNativePlanningPresentation(bool active)
+{
+    m_nativePlanningPresentation = active;
+    ScopedViewportContext context(*this);
+    if(m_scene) m_scene->setNativePlanningPresentation(active);
+    update();
+}

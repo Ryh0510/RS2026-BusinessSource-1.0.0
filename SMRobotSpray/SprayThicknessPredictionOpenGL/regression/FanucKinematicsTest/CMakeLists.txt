@@ -1,0 +1,4 @@
+add_executable(FanucKinematicsTest main.cpp)
+target_link_libraries(FanucKinematicsTest PRIVATE SMRobotSpray::SprayThicknessPredictionOpenGL)
+set_target_properties(FanucKinematicsTest PROPERTIES FOLDER tests/SMRobotSpray)
+add_test(NAME FanucKinematicsTest COMMAND $<TARGET_FILE:FanucKinematicsTest>)

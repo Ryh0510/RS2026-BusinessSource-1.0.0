@@ -1,3 +1,4 @@
+#include "CaptureTrajectoryHost.h"
 #pragma once
 
 namespace robot_qt_viewer { class RobotQtViewerEnvironmentController; }
@@ -93,7 +94,7 @@ namespace sdk
 }
 
 class MainWindow
-    : public QMainWindow
+    : public QMainWindow, public robot_qt_viewer::CaptureTrajectoryHost
     , public robot_qt_viewer::IRobotQtViewerLanguageParticipant
 {
 public:
@@ -109,6 +110,10 @@ public:
     ~MainWindow() override;
     bool setUserCoordinateFrame(const simulation_project::TransformDesc& pose, QString& error);
     bool commitSdkSceneChanges(QString& error);
+    bool commitTrajectoryVisibility(QString& error);
+    bool setTrajectoryVisibility(const QString& id, bool visible, QString& error);
+    bool followControllerPosition(const QJsonObject& position, QString& error) override;
+    bool displayCaptureTrajectory(const QJsonObject& record, QString& error) override;
     bool openProjectPathForProfiling(
         const std::filesystem::path& path,
         int exitDelayMs = -1,
@@ -172,6 +177,7 @@ private:
     void deleteSelectedRobot();
     void renamePointCloud(
         const robot_qt_viewer::SceneTreeIntentController::ContextMenuAction& action);
+    void handleToolTcpAction(const robot_qt_viewer::SceneTreeIntentController::ContextMenuAction& action);
     void handleSceneTreeContextMenuAction(
         const robot_qt_viewer::SceneTreeIntentController::ContextMenuAction& action);
     void addRobotLinksToTree(
@@ -288,6 +294,8 @@ private:
     robot_qt_viewer::SceneExplorerWorkbenchShellPort* m_sceneExplorerWorkbenchPort = nullptr;
     StatusPanelWidget* m_statusPanelWidget = nullptr;
     robot_qt_viewer::RobotRunWorkbenchShellPort* m_robotRunWorkbenchPort = nullptr;
+    robot_qt_viewer::RobotRunWorkbenchShellPort* m_nativeRunWorkbenchPort = nullptr;
+    std::function<void(const QString&)> m_selectCollisionOptimizationTrajectory;
     robot_qt_viewer::ToolSetupWorkbenchShellPort* m_toolSetupWorkbenchPort = nullptr;
     robot_qt_viewer::CollisionConfigWorkbenchShellPort* m_collisionWorkbenchPort = nullptr;
     QStackedWidget* m_taskPanelStack = nullptr;

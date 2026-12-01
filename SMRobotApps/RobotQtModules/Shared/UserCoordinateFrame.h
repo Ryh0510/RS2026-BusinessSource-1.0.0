@@ -5,10 +5,18 @@
 #include <QString>
 
 namespace robot_qt_viewer {
+class IRobotQtViewerMotionPlanningViewportPort;
 class PlanningDataSource;
 class RobotQtViewerDocumentContext;
+void synchronizeUserCoordinateFrame(simulation_project::ProjectDocument& document,
+    const IRobotQtViewerMotionPlanningViewportPort* viewport);
+simulation_project::TransformDesc sceneObjectEditTransform(const simulation_project::ProjectDocument& document,
+    const simulation_project::SceneObjectDesc& object);
+simulation_project::TransformDesc sceneObjectWorldTransform(const simulation_project::ProjectDocument& document,
+    const simulation_project::SceneObjectDesc& object, const simulation_project::TransformDesc& edited);
 bool coordinateFrameDeleted(const simulation_project::ProjectDocument& document, const std::string& id);
 bool coordinateFrameVisible(const simulation_project::ProjectDocument& document, const std::string& id);
+bool coordinateFrameVisible(const simulation_project::ProjectDocument& document, const std::string& id, bool defaultVisible);
 void setCoordinateFrameState(simulation_project::ProjectDocument& document, const std::string& id, bool visible, bool deleted);
 // Project objects remain materialized in world coordinates for existing render,
 // collision and planning consumers. Their local pose is inverse(U) * world.

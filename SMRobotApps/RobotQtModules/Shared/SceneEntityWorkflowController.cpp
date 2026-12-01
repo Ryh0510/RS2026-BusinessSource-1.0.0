@@ -1,3 +1,5 @@
+#include "ToolTcpFrames.h"
+#include <QJsonArray>
 #include "SceneEntityWorkflowController.h"
 #include "UserCoordinateFrame.h"
 
@@ -305,6 +307,7 @@ namespace robot_qt_viewer
             QStringLiteral("importObject"),
             ProjectDirtyPolicy::UserEdit,
             [&](simulation_project::ProjectDocumentService& service, bool& changed, std::string& error) {
+                synchronizeUserCoordinateFrame(service.document(),m_context.motionPlanningViewport());
                 simulation_project::ProjectSceneEntityCommands commands(service.document());
                 commandResult = commands.addSceneObject(command);
                 if(!commandResult.success) {
@@ -532,7 +535,7 @@ namespace robot_qt_viewer
 
     SceneEntityMutationResult SceneEntityWorkflowController::setMountedTcp(
         const QString& attachmentId, const simulation_project::TransformDesc& assetToTcp,
-        const QString& convention, const QString& referenceLink)
+        const QString& convention, const QString& referenceLink, const std::vector<double>& definitionValues)
     {
         SceneEntityMutationResult result;
         result.entityId = attachmentId;
@@ -554,33 +557,37 @@ namespace robot_qt_viewer
                 if(!asset || asset->hasSensorIntrinsics || asset->assetKind == "sensor") {
                     error = "Select a tool, not a sensor"; return false;
                 }
-                if(std::count_if(doc.mountedAttachments.begin(), doc.mountedAttachments.end(),
-                    [&](const auto& value) { return value.assetId == oldAssetId; }) > 1) {
-                    auto copy = *asset;
-                    copy.id = service.makeUniqueId(oldAssetId + "_tcp");
-                    doc.attachmentAssets.push_back(copy);
-                    attachment->assetId = copy.id;
-                    asset = service.findAttachmentAsset(copy.id);
-                }
+                asset = editableMountedTool(service, *attachment);
                 asset->assetKind = "tool";
                 asset->assetType = "tool";
                 if(auto* source = service.findSceneObject(attachment->sourceObjectId)) source->objectType = "tool";
                 auto& frames = asset->functionalFrames;
-                frames.erase(std::remove_if(frames.begin(), frames.end(), [](const auto& f) {
-                    return f.frameType == "tcp";
-                }), frames.end());
+                auto tcp = activeTcp(frames);
+                if(tcp == frames.end()) {
+                    if(std::any_of(frames.begin(), frames.end(), [](const auto& f){ return f.frameType == "tcp"; })) {
+                        error = "Select one active TCP first";
+                        return false;
+                    }
+                    simulation_project::AttachmentFunctionalFrameDesc first;
+                    first.id = asset->id + ".tcp";
+                    first.name = "TCP";
+                    first.frameType = "tcp";
+                    frames.push_back(first);
+                    tcp = std::prev(frames.end());
+                }
                 for(auto& frame : frames) frame.primary = false;
-                simulation_project::AttachmentFunctionalFrameDesc tcp;
-                tcp.id = asset->id + ".tcp";
-                tcp.name = "TCP";
-                tcp.frameType = "tcp";
-                tcp.primary = true;
-                tcp.assetMountToFrame = assetToTcp;
-                frames.push_back(tcp);
+                tcp->primary = true;
+                tcp->assetMountToFrame = assetToTcp;
                 if(!service.setActiveMountedAttachment(attachment->mountFrameId, attachment->id, &error)) return false;
-                const auto key = "rws.tcp." + attachment->id;
-                const auto payload = QJsonDocument(QJsonObject{{"convention", convention},
-                    {"reference_link", referenceLink}}).toJson(QJsonDocument::Compact).toStdString();
+                const auto key = "rws.tcp." + tcpStateKey(asset->id, tcp->id);
+                QJsonObject preference{{"convention", convention}, {"reference_link", referenceLink}};
+                if(definitionValues.size()==7 && std::all_of(definitionValues.begin(),definitionValues.end(),
+                    [](double value){ return std::isfinite(value); })) {
+                    QJsonArray values;
+                    for(double value:definitionValues) values.append(value);
+                    preference.insert("definition_values",values);
+                }
+                const auto payload = QJsonDocument(preference).toJson(QJsonDocument::Compact).toStdString();
                 auto pref = std::find_if(doc.extensions.begin(), doc.extensions.end(), [&](const auto& e) { return e.key == key; });
                 if(pref == doc.extensions.end()) doc.extensions.push_back({key, 1, payload});
                 else pref->serializedPayload = payload;

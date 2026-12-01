@@ -2498,18 +2498,6 @@ namespace spraythickness::opengl
             if(task.trajectory.empty()) {
                 throw std::runtime_error("Thickness prediction requires a spray trajectory.");
             }
-            if(task.options.base.trajectorySamplingMode
-                    == TrajectorySamplingMode::ResampleByTimeStep
-                && (!std::isfinite(task.options.base.timeStep)
-                    || task.options.base.timeStep <= 0.0)) {
-                throw std::runtime_error(
-                    "Time-step trajectory resampling requires a positive finite time step.");
-            }
-            if(task.options.base.trajectorySamplingMode
-                    == TrajectorySamplingMode::ResampleByTimeStep
-                && task.options.base.timeStep <= 0.0) {
-                throw std::runtime_error("Thickness prediction time step must be positive.");
-            }
             if(task.options.axisymmetricProfile.enabled) {
                 if(!task.options.spatialFiltering.enabled) {
                     throw std::runtime_error(
@@ -2593,7 +2581,12 @@ namespace spraythickness::opengl
                 + std::to_string(allSpraySamples.size()) + " active deposition intervals"
                 + (task.options.base.trajectorySamplingMode
                     == TrajectorySamplingMode::ResampleByTimeStep
-                    ? " at " + std::to_string(task.options.base.timeStep) + " s"
+                    ? " at " + std::to_string(task.options.base.kinematicMode
+                          == spraytrajectory::TrajectoryKinematicMode::CNTv1
+                          ? spraytrajectory::FanucKinematicProfile::sampleSeconds
+                          : task.options.base.kinematicMode == spraytrajectory::TrajectoryKinematicMode::CNTv2
+                              ? task.options.base.cntV2.output_dt_ms * 0.001
+                              : task.options.base.timeStep) + " s"
                     : " from original points")).c_str());
         if(task.options.spatialFiltering.enabled) {
             try {

@@ -3,6 +3,11 @@ cmake_minimum_required(VERSION 3.20)
 set(TARGET_NAME RobotQtModulesShared)
 
 set(SOURCES
+    MountedToolConversion.cpp
+    MountedToolConversion.h
+    FreeformWorkpiecePlacement.cpp
+    FreeformWorkpiecePlacement.h
+    ToolTcpFrames.h
     UserCoordinateFrame.cpp
     UserCoordinateFrame.h
     PlanningDataSource.h

@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+class QString;
+
 namespace robot_qt_viewer
 {
     struct PaintingAnalysisMeshBinding
@@ -47,6 +49,18 @@ namespace robot_qt_viewer
             const std::string& name,
             const std::string& sourcePath,
             const Eigen::Isometry3d& worldFromModel = Eigen::Isometry3d::Identity());
+
+        static std::uint64_t meshFingerprint(const assetcore::ModelDesc& model,
+            const std::string& sourcePath, const Eigen::Isometry3d& worldFromModel);
+
+        static PaintingAnalysisMeshData fromRemeshed(sprayworkpiece::WorkpieceModel workpiece,
+            const Eigen::Isometry3d& worldFromModel);
+
+        // Writes model-local coordinates in millimeters.
+        static void writeBinaryStl(
+            const QString& path,
+            const sprayworkpiece::WorkpieceModel& workpiece,
+            const Eigen::Isometry3d& modelFromWorld = Eigen::Isometry3d::Identity());
 
         static PaintingAnalysisMeshData buildAdaptive(
             const assetcore::ModelDesc& model,

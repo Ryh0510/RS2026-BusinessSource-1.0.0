@@ -104,6 +104,16 @@ void verifyToolSetupMountTasks()
     MountTestServices services;
     ToolSetupWidget widget;
     ToolSetupModuleController controller(widget, context, services);
+    bool parentFrameVisible = false;
+    bool editedMountFrameVisible = false;
+    hub.subscribe(RobotQtViewerEventKind::ViewportPreviewChanged, &controller,
+        [&](const RobotQtViewerEvent&) {
+            const auto& mutation = preview.lastMutation();
+            if(mutation.setRobotMountFrameVisibility) {
+                parentFrameVisible = mutation.selectedLinkFrameVisible;
+                editedMountFrameVisible = mutation.mountFrameVisible;
+            }
+        });
     for(const auto kind : { RobotQtViewerEventKind::SelectionChanged,
              RobotQtViewerEventKind::ProjectDocumentChanged }) {
         hub.subscribe(kind, &controller, [&](const RobotQtViewerEvent& event) {
@@ -128,6 +138,8 @@ void verifyToolSetupMountTasks()
             "New mount must be an editable pending task");
         require(widget.currentMountId() == QStringLiteral("fanuc_flange_mount"),
             "New mount must select its draft id");
+        require(editedMountFrameVisible && !parentFrameVisible,
+            "A new mount must show its own axes without the parent link axes by default");
     };
     beginDraft();
     require(session.document().robotMounts.empty() && !session.isDirty(),
@@ -163,6 +175,8 @@ void verifyToolSetupMountTasks()
         "Create must dirty the project, end the task and select the persisted mount");
 
     controller.focusRobotMountTask(services.robotId, services.linkName, QStringLiteral("FanucToolMount"));
+    require(editedMountFrameVisible && !parentFrameVisible,
+        "Editing a mount must show its own axes without the parent link axes by default");
     require(buildToolSetupPanelView(session.document(), services.robotId, services.linkName,
                 QStringLiteral("FanucToolMount"), {}, {}, {}, {}, {}).addMountEnabled,
         "An existing mount on the selected link must not disable adding another mount");
@@ -172,6 +186,46 @@ void verifyToolSetupMountTasks()
     require(session.document().robotMounts.size() == 1 &&
             std::abs(session.document().robotMounts.front().linkToMount.z - transform.z) < 1.e-9,
         "Editing an existing mount must update it without inserting another mount");
+
+    const auto withoutDevice = session.document();
+    auto withDevice = withoutDevice;
+    simulation_project::AttachmentAssetDesc mountedAsset;
+    mountedAsset.id = "mount_edit_asset";
+    mountedAsset.assetType = "tool";
+    withDevice.attachmentAssets.push_back(mountedAsset);
+    simulation_project::MountedAttachmentDesc mountedDevice;
+    mountedDevice.id = "mount_edit_device";
+    mountedDevice.assetId = mountedAsset.id;
+    mountedDevice.mountFrameId = "FanucToolMount";
+    mountedDevice.mountToAssetMount.x = 0.123;
+    mountedDevice.enabled = true;
+    mountedDevice.visible = true;
+    withDevice.mountedAttachments.push_back(mountedDevice);
+    session.setDocument(withDevice, {}, false, false);
+    controller.focusRobotMountTask(services.robotId, services.linkName, QStringLiteral("FanucToolMount"));
+    require(!widget.hasAttachmentInstanceEditor() && !widget.hasAttachmentOffsetEditor() &&
+            !widget.hasAssetEditor(),
+        "Frame editing must exclude hidden device editors from submission");
+    transform.z = 0.05;
+    widget.setMountTransformEditor(true, true, QStringLiteral("Frame Transform"), transform);
+    widget.setMountFrameNameEditor(true, true, QStringLiteral("RenamedMount"));
+    apply->click();
+    require(!controller.hasPendingTaskChanges() && session.document().robotMounts.size() == 1 &&
+            session.document().robotMounts.front().id == "RenamedMount" &&
+            std::abs(session.document().robotMounts.front().linkToMount.z - transform.z) < 1.e-9 &&
+            session.document().mountedAttachments.front().mountFrameId == "RenamedMount" &&
+            std::abs(session.document().mountedAttachments.front().mountToAssetMount.x - 0.123) < 1.e-9 &&
+            selection.payload().mountId == QStringLiteral("RenamedMount"),
+        "Editing an occupied mount must update its frame and references without changing device offset");
+    beginDraft();
+    widget.setMountFrameNameEditor(true, true, QStringLiteral("ExtraMount"));
+    apply->click();
+    require(!controller.hasPendingTaskChanges() && session.document().robotMounts.size() == 2 &&
+            session.document().mountedAttachments.front().mountFrameId == "RenamedMount",
+        "Creating a frame with a device selected must not rebind that device");
+    session.setDocument(withoutDevice, {}, false, false);
+    transform = withoutDevice.robotMounts.front().linkToMount;
+    controller.refresh(services.robotId, services.linkName, QStringLiteral("FanucToolMount"));
 
     beginDraft();
     widget.setMountFrameNameEditor(true, true, QStringLiteral("FanucToolMount"));

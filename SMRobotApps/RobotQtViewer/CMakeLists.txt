@@ -88,6 +88,8 @@ configure_file(
 
 set(${APP_TARGET_NAME}_SHELL_SOURCES
     main.cpp
+    regression/ProgramDemoWindowProfile.cpp
+    regression/TrajectoryVisibilityWindowProfile.cpp
     regression/PlaybackWindowProfile.cpp
     regression/PlaybackWindowProfile.h
     MainWindow.cpp
@@ -227,6 +229,9 @@ add_custom_target(${APP_TARGET_NAME}RuntimeConfig
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${PROJECT_SOURCE_DIR}/data/robot/franka_panda_turntable"
         "$<TARGET_FILE_DIR:${APP_TARGET_NAME}>/data/robot/franka_panda_turntable"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${PROJECT_SOURCE_DIR}/data/robot/fanuc_m710ic50_urdf"
+        "$<TARGET_FILE_DIR:${APP_TARGET_NAME}>/data/robot/fanuc_m710ic50_urdf"
     COMMENT "Deploy RobotQtViewer runtime configuration, scene assets and environment"
     VERBATIM
 )
@@ -292,3 +297,18 @@ option(BuildSceneAssemblyTests "Build focused scene deletion and mount regressio
 if(BuildSceneAssemblyTests AND NOT BuildRegression_SMRobotApps)
     rs2026_add_test_unit(regression/ThemeStateSmokeTest)
 endif()
+
+# Controller capture utility uses the same deployment tree as the desktop host.
+add_subdirectory("${PROJECT_SOURCE_DIR}/SMRobotApps/RoboguideCapture" "${CMAKE_CURRENT_BINARY_DIR}/RoboguideCapture")
+if(TARGET RoboguideCaptureBridge)
+    add_dependencies(${APP_TARGET_NAME} RoboguideCaptureBridge)
+endif()
+
+if(MSVC)
+    target_compile_options(RobotQtViewer PRIVATE /utf-8 /bigobj /MP3)
+endif()
+foreach(native_tool_ RwsNativeTrajectoryEvaluate RwsLocalSearchWorker RwsModelKinematics RwsIkBenchmark)
+    if(TARGET ${native_tool_})
+        add_dependencies(RobotQtViewer ${native_tool_})
+    endif()
+endforeach()

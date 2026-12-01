@@ -6,11 +6,14 @@
   "workbenches": [
     "smrobot.mode.project-assembly",
     "smrobot.mode.robot-run",
+    "smrobot.mode.native-program-run",
     "smrobot.mode.tool-setup",
     "smrobot.mode.collision-config",
+    "smrobot.mode.collision-optimization",
     "smrobot.mode.motion-planning",
     "smrobot.mode.spray-process",
     "smrobot.mode.coating-analysis",
+    "smrobot.mode.pass-speed-optimization",
     "smrobot.mode.trajectory-optimization"
   ],
   "defaultWorkbench": "smrobot.mode.project-assembly"

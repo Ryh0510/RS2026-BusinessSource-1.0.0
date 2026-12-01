@@ -37,7 +37,15 @@ namespace robot_qt_viewer
     class RobotQtViewerMotionPlanningViewportAdapter : public IRobotQtViewerMotionPlanningViewportPort
     {
     public:
+        void setNativePlanningPresentation(bool active) override;
         explicit RobotQtViewerMotionPlanningViewportAdapter(RobotViewport& viewport) : m_viewport(viewport) {}
+        bool showProgramTrajectory(const QJsonObject& record, QString& error) override;
+        void setCollisionSprayCenter(const Eigen::Vector3d& position, bool visible) override;
+        bool setWorkbenchTrajectoryPreview(const QJsonObject& record, bool active, QString& error) override;
+        bool previewWorkbenchTcpAxis(const QString& axis, const QString& robotId, QString& error) override;
+        bool previewProgramTrajectoryDirection(const QJsonObject& record, QString& error) override;
+        bool userCoordinateFrame(simulation_project::TransformDesc& pose) const override;
+        QJsonObject userCoordinateFrameState() const override;
         using RobotForwardKinematics = std::function<Eigen::Isometry3d(const std::vector<double>&)>;
         RobotForwardKinematics robotForwardKinematics(const QString& robotId,
             const std::vector<std::string>& jointNames, bool includeTool) const override;
@@ -61,6 +69,11 @@ namespace robot_qt_viewer
         void clearTelemetryEndEffectorTrace() override;
         void appendTelemetryEndEffectorTraceSample(const QString& robotId) override;
         SprayMeasurementResult sprayMeasurementAtPose(const Eigen::Isometry3d& tcp, const QString& targetId, bool negativeZ) const override;
+        QJsonObject endEffectorTraceState() const override;
+        void setTrajectoryKinematicsVisibility(bool active, bool speed, bool acceleration) override;
+        void setPredictedTrajectoryKinematics(const QJsonArray& points) override;
+        void appendEndEffectorTraceJointPath(const QString& robotId,
+            const std::vector<std::string>& names, const std::vector<std::vector<double>>& samples) override;
         SprayMeasurementResult sprayMeasurement(const QString& robotId) const override;
         SprayMeasurementResult sprayMeasurement(const QString& robotId, const QString& targetId) const override;
         void setTrajectoryControlPointOverlay(const QString& trajectoryId,
@@ -127,6 +140,8 @@ namespace robot_qt_viewer
             RobotQtViewerViewportProjectState& projectState);
 
         bool setActivePreviewRobotMount(const QString& robotMountId) override;
+        bool mountedToolWorldTransform(const QString& attachmentId,
+            simulation_project::TransformDesc& transform) const override;
         bool previewRobotMountTransform(
             const QString& robotMountId,
             const simulation_project::TransformDesc& transform) override;
@@ -152,6 +167,8 @@ namespace robot_qt_viewer
         bool commitSceneObjectTransform(
             const QString& objectId,
             const simulation_project::TransformDesc& transform) override;
+        bool applyWorkpiecePlacementDocument(const simulation_project::ProjectDocument& document) override;
+        bool applyTrajectoryMetadataDocument(const simulation_project::ProjectDocument& document) override;
         bool removeSceneObject(const QString& objectId) override;
         bool previewObjectFrameTransform(
             const QString& objectId,
@@ -199,8 +216,11 @@ namespace robot_qt_viewer
             const std::filesystem::path& basePath) override;
         void setCollisionGeometryVisible(bool visible) override;
         bool collisionQueriesEnabled() const override;
+        bool virtualBafflesVisible() const override;
+        void setVirtualBafflesVisible(bool visible) override;
         bool setCollisionQueriesEnabled(bool enabled) override;
         bool setActiveCollisionDetector(const QString& detectorId) override;
+        void setActiveCollisionDetectorOnly(bool enabled) override;
         bool refreshCollisionDetectorNearest(const QString& detectorId) override;
         bool setCollisionDetectorEnabled(const QString& detectorId, bool enabled) override;
         bool setCollisionDetectorVisible(const QString& detectorId, bool visible) override;
@@ -270,6 +290,7 @@ namespace robot_qt_viewer
         void focusCoatingObject(const QString& objectId, double duration = 0.3) override;
         void setGpuPredictionBusy(bool busy) override;
         void setCoatingAnalysisView(bool active) override;
+        void setCoatingWorkpieceView(const QString& objectId) override;
         void clearCoatingModelVisibility(const QString& objectId) override;
         void setCoatingModelVisibilities(const QHash<QString, bool>& visibility) override;
         bool setCoatingModelVisible(const QString& objectId, bool visible) override;
@@ -281,12 +302,14 @@ namespace robot_qt_viewer
         bool setCoatingTrajectoryPreviewVisible(
             bool visible,
             bool showTrajectoryLines = true,
-            bool showSprayPointFrames = true) override;
+            bool showSprayPointFrames = true,
+            bool showTcpPoints = false) override;
         void setCoatingTrajectoryPreview(
             const std::vector<CoatingTrajectoryPreviewPoint>& points,
             bool visible,
             bool showTrajectoryLines = true,
-            bool showSprayPointFrames = true) override;
+            bool showSprayPointFrames = true,
+            bool showTcpPoints = false) override;
         bool clearCoatingPredictionModel(const QString& objectId) override;
         bool setCoatingPredictionModel(
             const QString& objectId,

@@ -84,7 +84,8 @@ namespace robot_qt_viewer
         SceneEntityMutationResult setEntityRole(SceneEntityKind kind, const QString& entityId, const QString& role);
         SceneEntityMutationResult setMountedTcp(const QString& attachmentId,
             const simulation_project::TransformDesc& assetToTcp,
-            const QString& convention, const QString& referenceLink);
+            const QString& convention, const QString& referenceLink,
+            const std::vector<double>& definitionValues = {});
         SceneEntityMutationResult setRobotBaseTransform(
             const QString& robotId,
             const simulation_project::TransformDesc& transform);

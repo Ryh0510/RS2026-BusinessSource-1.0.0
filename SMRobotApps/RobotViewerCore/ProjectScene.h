@@ -2,6 +2,7 @@
 #include <AssetCore/ModelDesc.h>
 
 #include <memory>
+#include <limits>
 #include <functional>
 #include <Eigen/Geometry>
 #include <filesystem>
@@ -19,6 +20,7 @@ namespace simulation_project
     struct ProjectDocument;
 }
 
+class QPainter;
 struct RobotCollisionProxyRequest;
 struct RobotCollisionProxyQualitySummary;
 struct RobotCollisionRobotSummary;
@@ -71,7 +73,24 @@ public:
         double frameZAxisZ = 1.0;
         bool sprayEnabled = false;
         bool startsNewSegment = false;
+        bool captureSpeedSamePoll = false;
+        double captureSpeedMmS = -1.0;
+        double captureAccelerationMps2 = std::numeric_limits<double>::quiet_NaN();
+        bool captureAccelerationApproximate = false;
+        float captureSpeedRatio = -2.f; // -2: normal trajectory, -1: unknown speed
+        double captureLabelX = 0.0;
+        double captureLabelY = 0.0;
+        double captureLabelZ = 0.0;
+        // Explicit coating target in world coordinates (meters).
+        bool hasTcpPoint = false;
+        double tcpPointX = 0.0;
+        double tcpPointY = 0.0;
+        double tcpPointZ = 0.0;
     };
+
+    void drawTrajectoryKinematicsLabels(QPainter& painter, int width, int height,
+        bool showSpeed, bool showAcceleration,
+        const std::vector<CoatingTrajectoryPreviewPoint>* predicted = nullptr) const;
 
     struct CoatingPredictionDebugTriangle
     {
@@ -334,15 +353,30 @@ public:
     void resize(int width, int height);
     void update(double timeSeconds, bool updateCollisionPresentation = true);
     // Requery current geometry without advancing playback or submitting duplicate overlays.
-    void refreshCollisionPresentation(bool submitOverlays = true);
+    void refreshCollisionPresentation(bool submitOverlays = true, bool query = true);
+    bool renderRobotJointPreview(const std::string& robotId,
+        const std::vector<std::string>& names, const std::vector<double>& values);
+    void setNativePlanningPresentation(bool active);
+    void rebuildNativeVirtualBaffles();
+    std::string nativeVirtualBaffleStatus();
     void rebuildVirtualBaffles();
     std::string virtualBaffleStatus();
+    bool virtualBafflesVisible() const;
+    void setVirtualBafflesVisible(bool visible);
+    void setCollisionSprayPreview(const std::vector<Eigen::Vector3d>& targets,
+        const std::vector<Eigen::Vector3d>& tcp, bool targetPoints, bool targetLine,
+        bool tcpPoints, bool tcpLine);
+    void setCollisionSprayCenter(const Eigen::Vector3d& position, bool visible);
     void setSprayReferencePaths(const std::vector<Eigen::Vector3d>& input, const std::vector<Eigen::Vector3d>& targets);
-    void setSprayDirectionArrow(const Eigen::Vector3d& origin, const Eigen::Vector3d& target, bool visible);
+    std::vector<Eigen::Vector3d> workpieceSprayHits(const std::vector<Eigen::Vector3d>& origins,
+        const std::vector<Eigen::Vector3d>& directions, const std::string& workpieceId = {}) const;
+    void setSprayDirectionArrow(const Eigen::Vector3d& origin, const Eigen::Vector3d& target, bool visible,
+        bool tcpAxisHint = false);
     ProjectSceneTrianglePickResult pickTriangleScreenPoint(int x, int y) const;
     void render();
     void focusCoatingObject(const std::string& objectId, double duration = 0.3);
     void setCoatingAnalysisView(bool active);
+    bool setCoatingWorkpieceView(const std::string& objectId);
     void clearCoatingModelVisibility(const std::string& objectId);
     void setCoatingModelVisibilities(const std::unordered_map<std::string, bool>& visibility);
     bool setCoatingModelVisible(const std::string& objectId, bool visible);
@@ -353,12 +387,15 @@ public:
     bool setCoatingTrajectoryPreviewVisible(
         bool visible,
         bool showTrajectoryLines = true,
-        bool showSprayPointFrames = true);
+        bool showSprayPointFrames = true,
+        bool showTcpPoints = false);
+    std::vector<CoatingTrajectoryPreviewPoint> trajectoryPreviewPoints() const;
     void setCoatingTrajectoryPreview(
         const std::vector<CoatingTrajectoryPreviewPoint>& points,
         bool visible,
         bool showTrajectoryLines = true,
-        bool showSprayPointFrames = true);
+        bool showSprayPointFrames = true,
+        bool showTcpPoints = false);
     bool clearCoatingPredictionModel(const std::string& objectId);
     bool setCoatingPredictionModel(
         const std::string& objectId,
@@ -494,6 +531,8 @@ public:
     bool setRobotJointValues(const std::string& robotId,
         const std::vector<std::string>& jointNames, const std::vector<double>& values);
     // FANUC native deg/mm to model joints; numbered axes and the shipped M710 serial coupling are resolved here.
+    bool setRobotControllerJointValuesByDof(const std::string& preferredRobotId,
+        const std::vector<double>& values, std::string* matchedRobotId = nullptr);
     bool setRobotJointValuesByDof(const std::vector<double>& values, std::string* matchedRobotId = nullptr);
     bool robotJointValue(
         const std::string& robotId,
@@ -509,6 +548,9 @@ public:
         const simulation_project::TransformDesc& transform);
     // Runtime-only visibility override. It is reapplied whenever the scene
     // refreshes its normal focus and document visibility state.
+    void setFreeformPlanningViewActive(bool active);
+    bool sceneRobotVisible(const std::string& robotId, bool& visible) const;
+    bool sceneMountedAttachmentVisible(const std::string& attachmentId, bool& visible) const;
     bool setSceneObjectVisibilityOverride(const std::string& objectId, bool visible);
     bool clearSceneObjectVisibilityOverride(const std::string& objectId);
     void clearSceneObjectVisibilityOverrides();
@@ -564,6 +606,17 @@ public:
     void clearTelemetryEndEffectorTrace();
     void appendTelemetryEndEffectorTraceSample(const std::string& robotId);
     std::size_t telemetryEndEffectorTracePointCount() const;
+    struct EndEffectorTraceState {
+        bool enabled = false;
+        std::string robotId;
+        std::size_t pointCount = 0;
+        std::size_t revision = 0;
+        bool valid = false;
+    };
+    EndEffectorTraceState endEffectorTraceState() const;
+    void appendEndEffectorTraceJointPath(const std::string& robotId,
+        const std::vector<std::string>& jointNames,
+        const std::vector<std::vector<double>>& samples);
     std::size_t endEffectorTracePointCount() const;
     // Measures a supplied world TCP without moving any runtime robot.
     SprayMeasurement sprayMeasurementAtPose(const Eigen::Isometry3d& tcp,
@@ -589,10 +642,16 @@ public:
     bool collisionQueriesEnabled() const;
     bool setCollisionQueriesEnabled(bool enabled);
     bool setActiveCollisionDetector(const std::string& id);
+    bool setActiveCollisionDetectorOnly(bool enabled);
     bool refreshCollisionDetectorNearest(const std::string& id);
     bool setCollisionDetectorEnabled(const std::string& id, bool enabled);
     bool setCollisionDetectorVisible(const std::string& id, bool visible);
     bool updateCollisionDetectorRuntimeOptions(const simulation_project::CollisionDetectorDesc& desc);
+    bool applyToolTcpDocument(const simulation_project::ProjectDocument& document);
+    void setToolTcpPreview(const std::string& attachmentId, const simulation_project::TransformDesc& pose);
+    void clearToolTcpPreview();
+    bool setSelectedToolTcp(const std::string& assetId, const std::string& frameId);
+    std::vector<Eigen::Isometry3d> selectedToolTcpPreviewPoses() const;
     bool applyUserCoordinateFrameDocument(const simulation_project::ProjectDocument& document);
     bool rebuildCollisionDetectorsFromDocument(const simulation_project::ProjectDocument& document);
     bool removeCollisionDetector(const std::string& id);

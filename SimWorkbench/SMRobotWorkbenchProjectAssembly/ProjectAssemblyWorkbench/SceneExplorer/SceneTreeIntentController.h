@@ -42,6 +42,7 @@ namespace robot_qt_viewer
             SetAsTool,
             SetAsWorkpiece,
             EditTcp,
+            AddToolTcp, EditToolTcp, EnableToolTcp, DeleteToolTcp, ShowToolTcp, HideToolTcp,
             EditUserFrame,
             DeleteCoordinateFrame,
             ShowTrajectory,
@@ -49,7 +50,9 @@ namespace robot_qt_viewer
             DeleteTrajectory,
             ConfigureCollisionModel,
             AddToDetectorSetA,
-            AddToDetectorSetB
+            AddToDetectorSetB,
+            HideTrajectory,
+            EnableTrajectory
         };
 
         struct ContextMenuAction

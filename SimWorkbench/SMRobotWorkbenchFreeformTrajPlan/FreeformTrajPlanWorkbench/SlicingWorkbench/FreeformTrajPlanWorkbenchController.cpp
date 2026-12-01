@@ -1,3 +1,7 @@
+#include <SimulationProject/RuntimePaths.h>
+#include <SimulationProject/AssetResolver.h>
+#include "UserCoordinateFrame.h"
+#include "FreeformWorkpiecePlacement.h"
 #include "FreeformTrajPlanWorkbenchController.h"
 #include "TrajectoryExportSampling.h"
 #include "SectionSweepWorkbench/SectionSweepAdapters.h"
@@ -404,6 +408,24 @@ namespace
     }
 }
 
+namespace {
+    bool loadPlanningMesh(const QString& path, ModelTrajPlan::GeneralData& data)
+    {
+        if(QFileInfo(path).suffix().compare(QStringLiteral("stl"), Qt::CaseInsensitive) != 0 ||
+            !QFileInfo(path).isFile()) return false;
+        try {
+            ModelTrajPlan::STLProcessor processor;
+            if(!processor.preprocessSTL(path.toStdString(), data.modelDataManager_) ||
+                data.modelDataManager_.totalTriangleCount_ == 0) return false;
+        } catch(const std::exception&) {
+            return false;
+        }
+        data.filePaths_ = {path.toStdString()};
+        data.processingState_.isSTLProcessed = true;
+        data.currentState_ = ModelTrajPlan::DataState::Loaded;
+        return true;
+    }
+}
 namespace smrobot::workbench::freeform
 {
     FreeformTrajPlanWorkbenchController::FreeformTrajPlanWorkbenchController(
@@ -417,6 +439,11 @@ namespace smrobot::workbench::freeform
           m_previewUpdated(std::move(previewUpdated)), m_previewCleared(std::move(previewCleared))
     {
         QSettings settings;
+        m_generalData.boundaryData_.upperBoundaryFollowGlobalSprayDistance_ = settings.value("freeform/upperBoundaryFollowGlobalSprayDistance", true).toBool();
+        m_generalData.boundaryData_.upperBoundarySprayDistance_ = settings.value("freeform/upperBoundarySprayDistance", 0.0).toDouble();
+        m_generalData.boundaryData_.lowerBoundaryFollowGlobalSprayDistance_ = settings.value("freeform/lowerBoundaryFollowGlobalSprayDistance", true).toBool();
+        m_generalData.boundaryData_.lowerBoundarySprayDistance_ = settings.value("freeform/lowerBoundarySprayDistance", 0.0).toDouble();
+
         m_generalData.trajData_.generationParams_.upperTransitionSmoothPose = settings.value("freeform/upperTransitionSmoothPose", false).toBool();
         m_generalData.trajData_.generationParams_.upperTransitionOppositeOffset = settings.value("freeform/upperTransitionOppositeOffset", false).toBool();
         m_generalData.trajData_.generationParams_.upperTransitionNormalOffset = settings.value("freeform/upperTransitionNormalOffset", true).toBool();
@@ -445,6 +472,8 @@ namespace smrobot::workbench::freeform
         connect(regionalPanel, &RegionalParameterPanel::actionRequested, this, &FreeformTrajPlanWorkbenchController::regionalAction);
         connect(regionalPanel, &RegionalParameterPanel::parametersEdited, this, &FreeformTrajPlanWorkbenchController::regionalParametersEdited);
         connect(regionalPanel, &RegionalParameterPanel::colorsChanged, this, [this](){ refreshRegionalOverlay(); });
+        connect(&workflowPanel, &FreeformTrajPlanWorkflowPanel::projectModelRequested,
+            this, &FreeformTrajPlanWorkbenchController::selectProjectModel);
         connect(&workflowPanel, &FreeformTrajPlanWorkflowPanel::importModelRequested,
             this, &FreeformTrajPlanWorkbenchController::importModel);
         connect(&workflowPanel, &FreeformTrajPlanWorkflowPanel::planningModeRequested,
@@ -507,13 +536,17 @@ namespace smrobot::workbench::freeform
             m_workflowPanel.setPlanningMethod(spray_freeform_traj_plan::PlanningMethod::Slicing);
             m_parameterPanel.setPlanningMethod(spray_freeform_traj_plan::PlanningMethod::Slicing);
             m_workflowPanel.setStatus(QStringLiteral("等待导入曲面模型。"), true);
-        } else if(m_regionalPlanning && !m_regionalBusy && (event.kind==robot_qt_viewer::RobotQtViewerEventKind::ProjectDocumentChanged ||
+        } else if(m_workbenchActive && m_regionalPlanning && !m_regionalBusy && (event.kind==robot_qt_viewer::RobotQtViewerEventKind::ProjectDocumentChanged ||
             event.kind==robot_qt_viewer::RobotQtViewerEventKind::ViewportReloaded)) {
             refreshRegionalOverlay();publishSharedData();
-        } else if(m_sectionPlanning && (event.kind==robot_qt_viewer::RobotQtViewerEventKind::ProjectDocumentChanged ||
+        } else if(m_workbenchActive && m_sectionPlanning && (event.kind==robot_qt_viewer::RobotQtViewerEventKind::ProjectDocumentChanged ||
             event.kind==robot_qt_viewer::RobotQtViewerEventKind::ViewportReloaded)) {
             refreshSectionSweepOverlay();
         }
+        if(event.kind == robot_qt_viewer::RobotQtViewerEventKind::ProjectOpened ||
+            event.kind == robot_qt_viewer::RobotQtViewerEventKind::ProjectDocumentChanged) refreshProjectModels();
+        if(m_workbenchActive && event.kind == robot_qt_viewer::RobotQtViewerEventKind::ViewportReloaded &&
+            event.viewport.reloadSucceeded) refreshModelVisibility();
     }
     void FreeformTrajPlanWorkbenchController::setPlanningMethod(spray_freeform_traj_plan::PlanningMethod method)
     {
@@ -634,7 +667,6 @@ namespace smrobot::workbench::freeform
 
     void FreeformTrajPlanWorkbenchController::importModel(const QString& path)
     {
-        if(m_regionalBusy){showResult(false,QStringLiteral("请先取消分区计算并等待完成。"));return;}
         for(auto* dialog : m_workflowPanel.findChildren<QDialog*>(QStringLiteral("slicingAdjustDialog"))) dialog->reject();
         if(auto* dialog = m_workflowPanel.findChild<QDialog*>(QStringLiteral("trajectoryFrameDialog"))) dialog->reject();
         if(path.isEmpty()) {
@@ -646,74 +678,17 @@ namespace smrobot::workbench::freeform
         if(!selectModelUnitScale(&m_workflowPanel, path, &scaleToMeters)) {
             return;
         }
-        const QString previousObjectId = m_modelObjectId;
         ModelTrajPlan::GeneralData importedData;
-        ModelTrajPlan::STLProcessor stlProcessor;
-        if(!stlProcessor.preprocessSTL(path.toStdString(), importedData.modelDataManager_)) {
-            showResult(false, QStringLiteral("无法读取曲面模型。"));
+        if(!loadPlanningMesh(path, importedData)) {
+            showResult(false, QStringLiteral("无法读取曲面 STL 模型。"));
             return;
         }
-        // BurTrajPlan and its UI parameters use the STL's native millimetre
-        // coordinates. SceneObjectDesc owns the independent metres conversion
-        // for the platform viewport below; never apply that conversion here.
-        importedData.filePaths_ = { path.toStdString() };
-        importedData.processingState_.isSTLProcessed = true;
-        importedData.currentState_ = ModelTrajPlan::DataState::Loaded;
-
         robot_qt_viewer::SceneEntityWorkflowController sceneWorkflow(m_context);
         const auto importResult = sceneWorkflow.importSceneObjectFromPath(
-            std::filesystem::path(path.toStdWString()), "workpiece");
+            std::filesystem::path(path.toStdWString()), "workpiece", scaleToMeters);
         if(!importResult.success) {
             showResult(false, importResult.message);
             return;
-        }
-
-        // SceneObjectDesc defaults to scale 1.0. Make its displayed and collision
-        // geometry use the exact same unit conversion as the Document mesh.
-        const robot_qt_viewer::ProjectMutationResult scaleResult =
-            m_context.documentController().mutateProject(
-                QStringLiteral("freeformTrajPlan.setModelUnitScale"),
-                robot_qt_viewer::ProjectDirtyPolicy::UserEdit,
-                [&](simulation_project::ProjectDocumentService& service,
-                    bool& changed,
-                    std::string& error) {
-                    simulation_project::SceneObjectDesc* object =
-                        service.findSceneObject(importResult.entityId.toStdString());
-                    if(object == nullptr) {
-                        error = "Imported workpiece was not found in the project document.";
-                        return false;
-                    }
-
-                    changed = object->visualScale != scaleToMeters ||
-                        object->collisionScale != scaleToMeters;
-                    object->visualScale = scaleToMeters;
-                    object->collisionScale = scaleToMeters;
-                    return true;
-                });
-
-        if(!scaleResult.success) {
-            sceneWorkflow.restoreImportState(importResult);
-            robot_qt_viewer::ViewportReloadWorkflowController(m_context).reload(
-                QStringLiteral("freeformTrajPlan.restoreFailedModelImport"));
-            showResult(false, scaleResult.message);
-            return;
-        }
-
-        // Replace the previous workpiece only after the new model and its scale
-        // have both been stored successfully.
-        if(!previousObjectId.isEmpty()) {
-            if(auto* viewport = m_context.visualizationViewport()) {
-                viewport->clearSceneObjectVisibilityOverride(previousObjectId);
-            }
-            const auto deleteResult = sceneWorkflow.deleteEntity(
-                robot_qt_viewer::SceneEntityKind::Object, previousObjectId);
-            if(!deleteResult.success) {
-                sceneWorkflow.restoreImportState(importResult);
-                robot_qt_viewer::ViewportReloadWorkflowController(m_context).reload(
-                    QStringLiteral("freeformTrajPlan.restoreFailedModelReplacement"));
-                showResult(false, deleteResult.message);
-                return;
-            }
         }
 
         robot_qt_viewer::ViewportReloadWorkflowController reloadWorkflow(m_context);
@@ -726,45 +701,14 @@ namespace smrobot::workbench::freeform
             return;
         }
 
-        m_modelObjectId = importResult.entityId;
-        if(!m_modelVisible) {
-            if(auto* viewport = m_context.visualizationViewport()) {
-                viewport->setSceneObjectVisibilityOverride(m_modelObjectId, false);
-            }
+        QString placementError;
+        if(m_workbenchActive && !robot_qt_viewer::placeFreeformWorkpieces(m_context, true, placementError)) {
+            sceneWorkflow.restoreImportState(importResult);
+            reloadWorkflow.reload(QStringLiteral("freeformTrajPlan.restoreFailedModelImport"));
+            showResult(false, placementError);
+            return;
         }
-        m_modelPath = path;
-        m_regionalSession.clear();updateRegionalPanel();
-        m_sectionResult = {};
-        m_algorithmToSceneScale = scaleToMeters;
-        // Import creates a fresh algorithm document. Preserve values owned by
-        // the persistent parameter panel; otherwise its displayed settings
-        // (notably Slice Count Limit) disagree with the new document.
-        const auto managedParameters = m_generalData.slicingData_.managedParams_;
-        const auto generationParameters = m_generalData.trajData_.generationParams_;
-        const double chordErrorTolerance = m_generalData.boundaryData_.epsilon_;
-        const double minimumSpacing = m_generalData.boundaryData_.minStep_;
-        m_plan.clear(m_generalData);
-        m_generalData = std::move(importedData);
-        m_generalData.slicingData_.managedParams_ = managedParameters;
-        m_generalData.trajData_.generationParams_ = generationParameters;
-        m_generalData.boundaryData_.epsilon_ = chordErrorTolerance;
-        m_generalData.boundaryData_.minStep_ = minimumSpacing;
-        m_workflowPanel.setModelPath(path);
-        publishSharedData();
-
-        // New model invalidates all temporary slice, trajectory, and connection overlays.
-        clearAllOverlays(m_context.visualizationViewport());
-        if(m_previewCleared) {
-            m_previewCleared();
-        }
-
-        m_context.selectionModel().selectSceneObject(
-            m_modelObjectId, QStringLiteral("freeformTrajPlan.importModel"));
-        if(auto* selectionViewport = m_context.selectionViewport()) {
-            selectionViewport->selectSceneObject(m_modelObjectId);
-        }
-
-        showResult(true, QStringLiteral("曲面模型已导入并显示：%1").arg(m_modelObjectId));
+        adoptModel(importResult.entityId, path, scaleToMeters, std::move(importedData));
     }
         
     void FreeformTrajPlanWorkbenchController::setSlicingMethod(bool adaptive)
@@ -1219,8 +1163,6 @@ namespace smrobot::workbench::freeform
         auto* forward = new QComboBox(dialog);
         auto* normalDirectionMode = new QComboBox(dialog);
         auto* forwardDirectionMode = new QComboBox(dialog);
-        normalDirectionMode->setObjectName(QStringLiteral("normalDirectionMode"));
-        forwardDirectionMode->setObjectName(QStringLiteral("forwardDirectionMode"));
         const QStringList axes = { "X+", "X-", "Y+", "Y-", "Z+", "Z-" };
         normal->addItems(axes); forward->addItems(axes);
         normalDirectionMode->addItem(QStringLiteral("控制点表面法向"));
@@ -1230,7 +1172,6 @@ namespace smrobot::workbench::freeform
         forwardDirectionMode->addItem(QStringLiteral("整条轨迹平均方向"));
         forwardDirectionMode->addItem(QStringLiteral("垂直于下边界"));
         auto* boundaryNormalDirectionSign = new QComboBox(dialog);
-        boundaryNormalDirectionSign->setObjectName(QStringLiteral("boundaryNormalDirectionSign"));
         boundaryNormalDirectionSign->addItem(QStringLiteral("正：指向上边界"), 1);
         boundaryNormalDirectionSign->addItem(QStringLiteral("负：指向下边界"), -1);
         const auto previous = m_generalData.trajData_.generationParams_;
@@ -1259,8 +1200,8 @@ namespace smrobot::workbench::freeform
         lowerTransitionPose->setCurrentIndex(previous.lowerTransitionSmoothPose ? 1 : 0);
         form->addRow(QStringLiteral("上边界过渡点姿态"), upperTransitionPose);
         form->addRow(QStringLiteral("下边界过渡点姿态"), lowerTransitionPose);
-        upperTransitionPose->setToolTip(QStringLiteral("平滑姿态：采用同一条轨迹下边界点的完整姿态，前进方向偏移单独设置。下边界是离原点最近的一端。"));
-        lowerTransitionPose->setToolTip(QStringLiteral("平滑姿态：采用同一条轨迹上边界点的完整姿态，前进方向偏移单独设置。下边界是离原点最近的一端。"));
+        upperTransitionPose->setToolTip(QStringLiteral("默认姿态跟随本端边界姿态，边界前进方向由上面的逐段/整条轨迹平均设置决定；平滑姿态采用对端边界完整姿态。"));
+        lowerTransitionPose->setToolTip(QStringLiteral("默认姿态跟随本端边界姿态，边界前进方向由上面的逐段/整条轨迹平均设置决定；平滑姿态采用对端边界完整姿态。"));
         auto* upperTransitionOffset = new QComboBox(dialog);
         upperTransitionOffset->setObjectName(QStringLiteral("upperTransitionOffset"));
         auto* lowerTransitionOffset = new QComboBox(dialog);
@@ -1280,22 +1221,19 @@ namespace smrobot::workbench::freeform
             QCheckBox* follow;
             QDoubleSpinBox* distance;
         };
-        const auto addNormalOffset = [this, dialog, form, previous](const QString& id, const QString& label,
+        const auto addNormalOffset = [this, dialog, form, previous](const QString& label,
             bool enabled, bool follow, double distance) {
             NormalOffsetControls controls { new QCheckBox(QStringLiteral("沿法向偏移"), dialog),
                 new QCheckBox(QStringLiteral("跟随喷涂距离"), dialog), new QDoubleSpinBox(dialog) };
-            controls.enabled->setObjectName(id + QStringLiteral("NormalOffset"));
-            controls.follow->setObjectName(id + QStringLiteral("FollowSprayDistance"));
-            controls.distance->setObjectName(id + QStringLiteral("SprayDistance"));
             controls.enabled->setChecked(enabled);
             controls.follow->setChecked(follow);
-            controls.distance->setRange(0.0, 1000000.0);
+            controls.distance->setRange(-1000000.0, 1000000.0);
             controls.distance->setDecimals(3);
             controls.distance->setSuffix(QStringLiteral(" mm"));
-            controls.distance->setValue(follow ? std::abs(previous.offsetDistance) : std::abs(distance));
+            controls.distance->setValue(follow ? previous.offsetDistance : distance);
             controls.distance->setEnabled(enabled);
             controls.follow->setEnabled(enabled);
-            controls.distance->setToolTip(QStringLiteral("沿最终姿态法向计算喷涂距离；手动修改后不再跟随全局距离。关闭偏移时实际距离为 0，保留输入值。"));
+            controls.distance->setToolTip(QStringLiteral("沿最终姿态法向计算喷涂距离，负值使偏移方向反转。手动修改后不再跟随全局距离。关闭偏移时实际距离为 0，保留输入值。"));
             auto* row = new QWidget(dialog);
             auto* rowLayout = new QHBoxLayout(row);
             rowLayout->setContentsMargins(0, 0, 0, 0);
@@ -1312,15 +1250,21 @@ namespace smrobot::workbench::freeform
             connect(controls.follow, &QCheckBox::toggled, dialog, [this, controls](bool on) {
                 if(on) {
                     const QSignalBlocker blocker(controls.distance);
-                    controls.distance->setValue(std::abs(m_generalData.trajData_.generationParams_.offsetDistance));
+                    controls.distance->setValue(m_generalData.trajData_.generationParams_.offsetDistance);
                 }
             });
             return controls;
         };
-        const auto upperNormal = addNormalOffset(QStringLiteral("upperTransition"), QStringLiteral("上边界过渡点喷涂距离"),
+        const auto upperNormal = addNormalOffset(QStringLiteral("上边界过渡点喷涂距离"),
             previous.upperTransitionNormalOffset, previous.upperTransitionFollowSprayDistance, previous.upperTransitionSprayDistance);
-        const auto lowerNormal = addNormalOffset(QStringLiteral("lowerTransition"), QStringLiteral("下边界过渡点喷涂距离"),
+        const auto lowerNormal = addNormalOffset(QStringLiteral("下边界过渡点喷涂距离"),
             previous.lowerTransitionNormalOffset, previous.lowerTransitionFollowSprayDistance, previous.lowerTransitionSprayDistance);
+        upperNormal.enabled->setObjectName(QStringLiteral("upperTransitionNormalOffset"));
+        upperNormal.follow->setObjectName(QStringLiteral("upperTransitionFollowSprayDistance"));
+        upperNormal.distance->setObjectName(QStringLiteral("upperTransitionSprayDistance"));
+        lowerNormal.enabled->setObjectName(QStringLiteral("lowerTransitionNormalOffset"));
+        lowerNormal.follow->setObjectName(QStringLiteral("lowerTransitionFollowSprayDistance"));
+        lowerNormal.distance->setObjectName(QStringLiteral("lowerTransitionSprayDistance"));
         layout->addLayout(form);
         auto* explanation = new QLabel(QStringLiteral("正向沿当前法向/前进参考方向，负向相反。\nX 红、Y 绿、Z 蓝；第三轴自动按右手系确定。\n下边界为离原点最近的一端。过渡点姿态与偏移方向独立设置，重新生成轨迹后生效。"), dialog);
         explanation->setWordWrap(true); layout->addWidget(explanation);
@@ -1367,10 +1311,6 @@ namespace smrobot::workbench::freeform
         clearOverlay(m_context.visualizationViewport(), QStringLiteral("frameConfiguration"));
         if(result != QDialog::Accepted) return;
         auto& trajectory = m_generalData.trajData_;
-        const int boundarySign = boundaryNormalDirectionSign->currentData().toInt();
-        const bool directionChanged = trajectory.generationParams_.normalDirectionMode != normalDirectionMode->currentIndex()
-            || trajectory.generationParams_.forwardDirectionMode != forwardDirectionMode->currentIndex()
-            || trajectory.generationParams_.boundaryNormalDirectionSign != boundarySign;
         const Eigen::Matrix3d currentMapping = ModelTrajPlan::trajectoryFrameMapping(
             trajectory.generationParams_.normalAxis, trajectory.generationParams_.forwardAxis);
         const Eigen::Matrix3d delta = currentMapping.transpose() * ModelTrajPlan::trajectoryFrameMapping(normal->currentIndex(), forward->currentIndex());
@@ -1391,6 +1331,10 @@ namespace smrobot::workbench::freeform
             || trajectory.generationParams_.lowerTransitionNormalOffset != lowerNormal.enabled->isChecked()
             || trajectory.generationParams_.lowerTransitionFollowSprayDistance != lowerNormal.follow->isChecked()
             || trajectory.generationParams_.lowerTransitionSprayDistance != lowerNormal.distance->value();
+        const bool forwardDirectionModeChanged = trajectory.generationParams_.forwardDirectionMode != forwardDirectionMode->currentIndex();
+        const bool normalDirectionModeChanged = trajectory.generationParams_.normalDirectionMode != normalDirectionMode->currentIndex();
+        const int selectedBoundaryNormalSign = boundaryNormalDirectionSign->currentData().toInt() < 0 ? -1 : 1;
+        const bool boundaryNormalDirectionSignChanged = trajectory.generationParams_.boundaryNormalDirectionSign != selectedBoundaryNormalSign;
         trajectory.generationParams_.upperTransitionSmoothPose = upperTransitionPose->currentIndex() == 1;
         trajectory.generationParams_.upperTransitionOppositeOffset = upperTransitionOffset->currentIndex() == 1;
         trajectory.generationParams_.upperTransitionNormalOffset = upperNormal.enabled->isChecked();
@@ -1405,7 +1349,7 @@ namespace smrobot::workbench::freeform
         trajectory.generationParams_.forwardAxis = forward->currentIndex();
         trajectory.generationParams_.normalDirectionMode = normalDirectionMode->currentIndex();
         trajectory.generationParams_.forwardDirectionMode = forwardDirectionMode->currentIndex();
-        trajectory.generationParams_.boundaryNormalDirectionSign = boundarySign;
+        trajectory.generationParams_.boundaryNormalDirectionSign = selectedBoundaryNormalSign;
         QSettings settings;
         settings.setValue("freeform/upperTransitionSmoothPose", trajectory.generationParams_.upperTransitionSmoothPose);
         settings.setValue("freeform/upperTransitionOppositeOffset", trajectory.generationParams_.upperTransitionOppositeOffset);
@@ -1421,14 +1365,41 @@ namespace smrobot::workbench::freeform
         settings.setValue("freeform/forwardAxis", forward->currentIndex());
         settings.setValue("freeform/normalDirectionMode", normalDirectionMode->currentIndex());
         settings.setValue("freeform/forwardDirectionMode", forwardDirectionMode->currentIndex());
-        settings.setValue("freeform/boundaryNormalDirectionSign", boundarySign);
+        settings.setValue("freeform/boundaryNormalDirectionSign", selectedBoundaryNormalSign);
+        bool regenerated = false;
+        if((forwardDirectionModeChanged || boundaryNormalDirectionSignChanged || normalDirectionModeChanged) &&
+            !m_generalData.trajData_.sampledBoundaryPoints_.empty()) {
+            regenerated = m_plan.generateMATLABTrajectory(
+                m_generalData,
+                m_generalData.slicingData_.managedParams_.numTrajectories,
+                m_generalData.trajData_.generationParams_.z1Offset,
+                m_generalData.trajData_.generationParams_.z2Offset,
+                m_generalData.trajData_.generationParams_.offsetDistance);
+            if(regenerated) {
+                m_generalData.trajData_.connectionData_ = {};
+                clearOverlay(m_context.visualizationViewport(), QStringLiteral("connections"));
+                if(m_previewUpdated) m_previewUpdated(m_renderer.makePreview(m_generalData.trajData_.trajectoryPoints_));
+                if(m_trajectoriesVisible) submitLineOverlay(
+                    m_context.visualizationViewport(), QStringLiteral("trajectoryFrames"),
+                    m_renderer.makeTrajectoryFramePreview(m_generalData.trajData_.trajectoryPoints_),
+                    m_algorithmToSceneScale);
+            }
+        }
         setVisualizationVisibility(m_modelVisible, m_slicesVisible, m_trajectoriesVisible, m_connectionsVisible, m_referenceLinesVisible);
         if(!trajectory.trajectoryPoints_.empty() && m_previewUpdated) m_previewUpdated(m_renderer.makePreview(trajectory.trajectoryPoints_));
         if(trajectory.trajectoryPoints_.empty()) updatePreview();
-        clearUvModel();
+
+#if BUILD_UV_TRAJ_PLAN
+m_uvPipeline.clearModel();
+#endif
+
         publishSharedData();
-        showResult(true, transitionPoseChanged || directionChanged
-            ? QStringLiteral("配置已保存。请重新生成轨迹以应用法向、前进方向及过渡点设置。")
+        showResult(true, regenerated
+            ? QStringLiteral("配置已保存，已按新的姿态设置重新生成轨迹；连接数据已清除，请重新连接轨迹。")
+            : normalDirectionModeChanged && !trajectory.trajectoryPoints_.empty()
+            ? QStringLiteral("配置已保存；请重新生成轨迹以应用新的法向计算方式。")
+            : transitionPoseChanged || forwardDirectionModeChanged || boundaryNormalDirectionSignChanged
+            ? QStringLiteral("配置已保存，已有轨迹姿态已更新；请重新生成轨迹以应用过渡点姿态、偏移方向及喷涂距离。")
             : QStringLiteral("姿态配置已保存，已有轨迹姿态已更新。"));
         });
         updatePreview();
@@ -2249,6 +2220,9 @@ namespace smrobot::workbench::freeform
         snapshot.sceneScale = m_algorithmToSceneScale;
         snapshot.sprayAxis=(m_uvPlanning||m_sectionPlanning)?4:m_generalData.trajData_.generationParams_.normalAxis;
         snapshot.feedAxis=m_uvPlanning?2:m_generalData.trajData_.generationParams_.forwardAxis;
+        snapshot.previewSegmentsConnected = m_uvPlanning || m_sectionPlanning || m_regionalPlanning ||
+            (m_generalData.trajData_.connectionData_.isConnected_ &&
+             !m_generalData.trajData_.connectionData_.connectedTrajectory_.empty());
         snapshot.trajectory.name = snapshot.modelName.toStdString();
 
         if(!snapshot.hasModel()) { m_dataSource->clear(); return; }
@@ -2279,7 +2253,7 @@ namespace smrobot::workbench::freeform
                 point.time=source.time; point.velocity=source.velocity*m_algorithmToSceneScale; point.acceleration=source.acceleration*m_algorithmToSceneScale;
                 point.targetDistance=source.sprayDistance*m_algorithmToSceneScale;
                 point.targetNormal=-point.tcpPose.linear().col(2); point.sprayEnabled=source.sprayEnabled;
-                point.pointType=source.sprayEnabled?spraytrajectory::SprayPathPointType::Regular:spraytrajectory::SprayPathPointType::AirMove;
+                point.pointType=(source.pointType == 2 || !source.sprayEnabled)?spraytrajectory::SprayPathPointType::AirMove:spraytrajectory::SprayPathPointType::Regular;
                 snapshot.trajectory.segments.back().points.push_back(std::move(point));
             }
 #endif
@@ -2299,6 +2273,7 @@ namespace smrobot::workbench::freeform
                 point.velocity=(source.velocity>0?source.velocity:data.generationParams_.normalVelocity)*m_algorithmToSceneScale;
                 point.acceleration=source.acceleration*m_algorithmToSceneScale; point.targetDistance=source.spray_distance*m_algorithmToSceneScale;
                 point.sprayEnabled=true; point.workpieceRegionId=source.trajectory_index;
+                if(source.point_type == 2) point.pointType = spraytrajectory::SprayPathPointType::AirMove;
                 if(i>0) {
                     const double sourceDt=source.timestamp-points[i-1].timestamp;
                     const double travel=(source.pose.block<3,1>(0,3)-points[i-1].pose.block<3,1>(0,3)).norm()*m_algorithmToSceneScale;
@@ -2307,6 +2282,9 @@ namespace smrobot::workbench::freeform
                 point.time=elapsed;
                 snapshot.trajectory.segments.back().points.push_back(std::move(point));
             }
+        }
+        if(m_workbenchActive && snapshot.hasTrajectory()) {
+            if(auto* viewport = m_context.visualizationViewport()) viewport->setCoatingTrajectoryPreview({}, false);
         }
         m_dataSource->publish(std::move(snapshot));
     }
@@ -2350,5 +2328,175 @@ namespace smrobot::workbench::freeform
         submitLineOverlay(m_context.visualizationViewport(), QStringLiteral("uvTrajectory"),
             m_renderer.makeUvTrajectoryPreview(m_uvPipeline.getTrajectory()), m_algorithmToSceneScale);
 #endif
+    }
+
+    bool FreeformTrajPlanWorkbenchController::activateWorkbench(QString& error)
+    {
+        if(!robot_qt_viewer::placeFreeformWorkpieces(m_context, true, error)) return false;
+        m_workbenchActive = true;
+        refreshProjectModels();
+        if(m_modelObjectId.isEmpty()) {
+            const auto& document = m_context.document();
+            const auto selectedId = m_context.selectionModel().state().objectId.toStdString();
+            const auto eligible = [&](const auto& object) { return robot_qt_viewer::belongsToUserFrame(document, object); };
+            const auto selected = std::find_if(document.objects.begin(), document.objects.end(),
+                [&](const auto& object) { return object.id == selectedId && eligible(object); });
+            if(selected != document.objects.end()) selectProjectModel(QString::fromStdString(selected->id));
+            else if(std::count_if(document.objects.begin(), document.objects.end(), eligible) == 1) {
+                selectProjectModel(QString::fromStdString(std::find_if(document.objects.begin(), document.objects.end(), eligible)->id));
+            }
+        }
+        refreshModelVisibility();
+        if(!m_modelObjectId.isEmpty() && m_dataSource && m_dataSource->snapshot().hasTrajectory()) {
+            if(auto* viewport = m_context.visualizationViewport()) viewport->setCoatingTrajectoryPreview({}, false);
+        }
+        setVisualizationVisibility(m_modelVisible, m_slicesVisible, m_trajectoriesVisible,
+            m_connectionsVisible, m_referenceLinesVisible);
+        return true;
+    }
+
+    void FreeformTrajPlanWorkbenchController::adoptModel(const QString& id, const QString& path,
+        double scaleToMeters, ModelTrajPlan::GeneralData importedData)
+    {
+        ++m_regionalEpoch;
+        m_regionalCancel = true;
+        if(m_regionalThread.joinable()) m_regionalThread.join();
+        m_regionalBusy = false;
+        m_regionalSession.clear();
+        m_sectionResult = {};
+        updateRegionalPanel();
+
+        for(auto* dialog : m_workflowPanel.findChildren<QDialog*>()) dialog->reject();
+        m_modelObjectId = id;
+        refreshModelVisibility();
+#if BUILD_UV_TRAJ_PLAN
+        m_uvPipeline.clearModel();
+#endif
+        m_modelPath = path;
+        m_algorithmToSceneScale = scaleToMeters;
+        // Import creates a fresh algorithm document. Preserve values owned by
+        // the persistent parameter panel; otherwise its displayed settings
+        // (notably Slice Count Limit) disagree with the new document.
+        const auto managedParameters = m_generalData.slicingData_.managedParams_;
+        const auto generationParameters = m_generalData.trajData_.generationParams_;
+        const double chordErrorTolerance = m_generalData.boundaryData_.epsilon_;
+        const double minimumSpacing = m_generalData.boundaryData_.minStep_;
+        m_plan.clear(m_generalData);
+        m_generalData = std::move(importedData);
+        m_generalData.slicingData_.managedParams_ = managedParameters;
+        m_generalData.trajData_.generationParams_ = generationParameters;
+        m_generalData.boundaryData_.epsilon_ = chordErrorTolerance;
+        m_generalData.boundaryData_.minStep_ = minimumSpacing;
+        m_workflowPanel.setModelPath(path);
+        refreshProjectModels();
+        publishSharedData();
+
+        // New model invalidates all temporary slice, trajectory, and connection overlays.
+        clearAllOverlays(m_context.visualizationViewport());
+        if(m_previewCleared) {
+            m_previewCleared();
+        }
+
+        m_context.selectionModel().selectSceneObject(
+            m_modelObjectId, QStringLiteral("freeformTrajPlan.importModel"));
+        if(auto* selectionViewport = m_context.selectionViewport()) {
+            selectionViewport->selectSceneObject(m_modelObjectId);
+        }
+
+        showResult(true, QStringLiteral("当前曲面规划工件为 %1").arg(m_modelObjectId));
+    }
+
+    void FreeformTrajPlanWorkbenchController::clearModelVisibility()
+    {
+        if(auto* viewport = m_context.visualizationViewport()) {
+            for(const auto& object : m_context.document().objects) {
+                if(robot_qt_viewer::belongsToUserFrame(m_context.document(), object))
+                    viewport->clearSceneObjectVisibilityOverride(QString::fromStdString(object.id));
+            }
+        }
+    }
+
+    bool FreeformTrajPlanWorkbenchController::deactivateWorkbench(bool restoreUserPlacement, QString& error,
+        robot_qt_viewer::FreeformTrajectoryHandoff handoff)
+    {
+        if(m_regionalBusy && restoreUserPlacement) {
+            error = QStringLiteral("Regional planning is running. Finish or cancel it before switching workbenches.");
+            return false;
+        }
+
+        const auto* trajectory = m_dataSource && m_dataSource->snapshot().hasTrajectory() ? &m_dataSource->snapshot() : nullptr;
+        m_workbenchActive = false;
+        for(auto* dialog : m_workflowPanel.findChildren<QDialog*>()) dialog->reject();
+        clearAllOverlays(m_context.visualizationViewport());
+        if(restoreUserPlacement && !robot_qt_viewer::placeFreeformWorkpieces(m_context, false, error, trajectory, handoff)) {
+            m_workbenchActive = true;
+            setVisualizationVisibility(m_modelVisible, m_slicesVisible, m_trajectoriesVisible,
+                m_connectionsVisible, m_referenceLinesVisible);
+            return false;
+        }
+        clearModelVisibility();
+        // Leave the connection data available without recreating its overlay on re-entry.
+        if(restoreUserPlacement) m_parameterPanel.setConnectionsVisible(false);
+        if(m_previewCleared) m_previewCleared();
+        return true;
+    }
+
+    void FreeformTrajPlanWorkbenchController::refreshModelVisibility()
+    {
+        auto* viewport = m_context.visualizationViewport();
+        if(!m_workbenchActive || !viewport || m_modelObjectId.isEmpty()) return;
+        for(const auto& object : m_context.document().objects) {
+            if(!robot_qt_viewer::belongsToUserFrame(m_context.document(), object)) continue;
+            const auto id = QString::fromStdString(object.id);
+            viewport->setSceneObjectVisibilityOverride(id, id == m_modelObjectId && m_modelVisible);
+        }
+    }
+
+    void FreeformTrajPlanWorkbenchController::refreshProjectModels()
+    {
+        QVector<QPair<QString, QString>> models;
+        const auto& document = m_context.document();
+        for(const auto& object : document.objects) {
+            if(!robot_qt_viewer::belongsToUserFrame(document, object) || object.sourcePath.empty()) continue;
+            const auto id = QString::fromStdString(object.id);
+            models.append({id, QString::fromStdString(object.name.empty() ? object.id : object.name)});
+        }
+        if(!m_modelObjectId.isEmpty() && std::none_of(models.begin(), models.end(), [&](const auto& item) {
+            return item.first == m_modelObjectId;
+        })) {
+            requestWorkflowAction(spray_freeform_traj_plan::WorkflowAction::ClearModelData);
+        }
+        m_workflowPanel.setProjectModels(models, m_modelObjectId);
+    }
+
+    void FreeformTrajPlanWorkbenchController::selectProjectModel(const QString& id)
+    {
+        if(id.isEmpty() || id == m_modelObjectId) {
+            refreshProjectModels();
+            return;
+        }
+        const auto& session = m_context.projectSession();
+        const auto& document = session.document();
+        const auto found = std::find_if(document.objects.begin(), document.objects.end(),
+            [&](const auto& object) { return object.id == id.toStdString() && robot_qt_viewer::belongsToUserFrame(document, object); });
+        if(found == document.objects.end()) { refreshProjectModels(); return; }
+        const auto base = session.path().empty() ? simulation_project::RuntimePaths::applicationRoot() : session.path().parent_path();
+        const auto assetContext = simulation_project::AssetResolver::makeProjectContext(base, document);
+        const auto resolved = simulation_project::AssetResolver::resolveProjectPath(assetContext, found->sourcePath);
+        const QString path = QString::fromStdWString(resolved.wstring());
+        const double scale = found->visualScale;
+        ModelTrajPlan::GeneralData data;
+        if(!std::isfinite(scale) || scale <= 0.0 || !loadPlanningMesh(path, data)) {
+            refreshProjectModels();
+            showResult(false, QStringLiteral("无法将该工件载入曲面规划，请检查 STL 文件和模型比例。"));
+            return;
+        }
+        QString error;
+        if(m_workbenchActive && !robot_qt_viewer::placeFreeformWorkpieces(m_context, true, error)) {
+            refreshProjectModels();
+            showResult(false, error);
+            return;
+        }
+        adoptModel(id, path, scale, std::move(data));
     }
 }

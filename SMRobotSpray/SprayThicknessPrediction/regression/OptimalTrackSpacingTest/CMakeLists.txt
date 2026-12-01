@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+
+add_executable(OptimalTrackSpacingTest main.cpp)
+target_link_libraries(OptimalTrackSpacingTest PRIVATE SMRobotSpray::SprayThicknessPrediction)
+target_compile_features(OptimalTrackSpacingTest PRIVATE cxx_std_17)
+set_target_properties(OptimalTrackSpacingTest PROPERTIES FOLDER tests/SMRobotSpray)
+add_test(NAME OptimalTrackSpacingTest COMMAND $<TARGET_FILE:OptimalTrackSpacingTest>)

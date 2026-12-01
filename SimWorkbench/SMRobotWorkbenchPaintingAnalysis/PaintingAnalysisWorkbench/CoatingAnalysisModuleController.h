@@ -7,6 +7,8 @@
 #include <QHash>
 #include <QObject>
 #include <QPoint>
+#include <QVector>
+#include <QPair>
 #include <QString>
 
 #include <Eigen/Core>
@@ -14,8 +16,10 @@
 #include <cstdint>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <vector>
 
+class QTimer;
 class QMenu;
 
 namespace spraytrajectory
@@ -49,11 +53,15 @@ namespace robot_qt_viewer
             QObject* parent = nullptr);
         ~CoatingAnalysisModuleController() override;
 
-        void synchronizePlanningData(const QString& objectId, const spraytrajectory::SprayTrajectory& trajectory);
+        void synchronizePlanningData(const QString& objectId, const spraytrajectory::SprayTrajectory& trajectory,
+            std::vector<std::optional<Eigen::Vector3d>> surfaceTargets = {});
         void synchronizePlanningData(const PlanningDataSnapshot& snapshot);
+        // Load a file using the same unit and frame rules as the panel.
+        bool loadTrajectory(const QString& path, double scaleToMeters = 0.001);
         void releaseProjectSession();
         void activate();
         void deactivate();
+        void setAnalysisMode(CoatingAnalysisMode mode);
         void setLanguageCode(const QString& languageCode);
         void populateViewportContextMenu(QMenu* menu);
         void handleEvent(const RobotQtViewerEvent& event);
@@ -103,16 +111,25 @@ namespace robot_qt_viewer
         struct AxisymmetricProfileState;
         bool loadModel(const QString& path, double scaleToMeters);
         void openModelFromDialog();
-        bool loadTrajectory(const QString& path, double scaleToMeters = 0.001);
         void openTrajectoryFromDialog();
         void selectModelFileFromDialog();
         void selectTrajectoryFileFromDialog();
+        void synchronizeProjectTrajectory(bool explicitlyEnabled = false);
         void predictThickness();
         void setCurrentResultAsReference();
         void clearReferenceResult();
         void checkCurrentResultAgainstReference();
         void previewLocalInputs();
         void selectAxisymmetricProfileRegion();
+        // A queued speed optimization starts only after the mesh job succeeds.
+        void startFootprintRemesh(std::optional<bool> optimizeAfter = std::nullopt);
+        void pollFootprintRemesh();
+        void resetFootprintRemesh();
+        void restoreFootprintDisplay();
+        struct FootprintRemeshResult;
+        std::shared_ptr<const FootprintRemeshResult> refinedWorkpiece(const QString& objectId) const;
+        QString sourceWorkpieceId(const QString& modelId) const;
+        void updateWorkpieceMesh(bool refined);
         void cancelPrediction();
         void handlePredictionProgress(double progress, const QString& message);
         void handlePredictionFinished(const spraythickness::ThicknessPredictionResult& prediction);
@@ -120,6 +137,7 @@ namespace robot_qt_viewer
         void setShowModel(bool enabled);
         void setShowTrajectory(bool enabled);
         void setShowSprayPoints(bool enabled);
+        void setShowTcpPoints(bool enabled);
         void setShowThickness(bool enabled);
         void setThicknessPickEnabled(bool enabled);
         void setLocalDebugVisibility(
@@ -127,7 +145,8 @@ namespace robot_qt_viewer
             bool rotationAxis,
             bool localSector,
             bool sprayPoints);
-        void selectWorkpiece(const QString& objectId);
+        void selectWorkpiece(const QString& objectId, std::optional<bool> refined = std::nullopt);
+        void selectWorkpieceModel(const QString& modelId);
         void selectWorkpieceFromTree(const QString& objectId);
         void ensureWorkpieceSelection();
         void updateSelectedModelInfo();
@@ -135,7 +154,12 @@ namespace robot_qt_viewer
         void applyModelVisibilityOverrides();
         void clearSession();
         void applyVisualizationState();
+        void updateWorkpieceView();
         void submitTrajectoryPreview();
+        void retimeTrajectory(spraytrajectory::SprayTrajectory& trajectory, bool useNozzleExit = true) const;
+        void rebuildTrajectoryTiming(std::size_t warningCount);
+        spraytrajectory::SprayTrajectory trajectoryForPrediction(
+            spraythickness::ThicknessPredictionOptions& options) const;
         void updateTrajectoryPreviewVisibility();
         void applyOverlayAfterReload();
         bool applyCurrentSurfaceOverlay(QString* errorMessage);
@@ -168,13 +192,21 @@ namespace robot_qt_viewer
         void handleReproductionFinished(
             const spraythickness::AlgorithmReproductionResult& result);
         void handleReproductionFailed(const QString& message);
+        void enterSpeedOptimization();
+        void exitSpeedOptimization();
+        void runSpeedOptimization(bool runPredictionAfter);
+        void optimizeSpeedsOnSelectedMesh(bool runPredictionAfter);
+        void restoreOriginalTrajectorySpeeds();
+        void exportSpeedOptimizationResult();
         bool simulationActive() const;
         bool reproductionActive() const;
+        bool speedOptimizationActive() const;
+        bool usesPredictionGeometryMode() const;
         bool anyPredictionRunning() const;
 
         void handleWaypointInfoRequested(int index);
         void handleModelVisibilityToggleRequested(const QString& objectId);
-        void handleModelSetAsWorkpiece(const QString& objectId);
+        void exportWorkpieceModel(const QString& modelId);
         void handleThicknessClearRequested();
 
         CoatingAnalysisPanel& m_panel;
@@ -183,13 +215,24 @@ namespace robot_qt_viewer
         CoatingAnalysisVisibilityBar& m_visibilityBar;
         RobotQtViewerDocumentContext& m_context;
         CoatingAnalysisSession m_session;
+        struct FootprintRemeshJob;
+        std::unique_ptr<FootprintRemeshJob> m_footprintJob;
+        QHash<QString, std::shared_ptr<const FootprintRemeshResult>> m_refinedWorkpieces;
+        QTimer* m_footprintTimer = nullptr;
+        QString m_footprintStatus;
         std::unique_ptr<ThicknessPredictionJobController> m_predictionJob;
         std::unique_ptr<AlgorithmReproductionJobController> m_reproductionJob;
+        bool m_workpieceViewRequested = false;
         QString m_status = QStringLiteral("Load a model and trajectory to begin.");
         QString m_predictionObjectId;
         double m_predictionProgress = 0.0;
         bool m_active = false;
         bool m_hasSharedPlanningInput = false;
+        QVector<QPair<QString, QString>> m_projectTrajectories;
+        QString m_seenProjectTrajectoryId;
+        QString m_loadedProjectTrajectoryId;
+        std::string m_seenProjectTrajectoryPayload;
+        bool m_projectTrajectoryUpdatePending = false;
         bool m_hasCurrentThickness = false;
         double m_currentThicknessMeters = 0.0;
         bool m_hasRotationAxis = false;
@@ -216,6 +259,7 @@ namespace robot_qt_viewer
         CoatingAnalysisMode m_mode{ CoatingAnalysisMode::Prediction };
         bool m_reproductionGpuRun = false;
         QString m_reproductionStatus = QStringLiteral("No reproduction result yet.");
+        QString m_speedOptimizationStatus;
         sprayworkpiece::WorkpieceModel m_reproductionWorkpiece;
         SimulationExperimentData m_simulation;
         bool m_simulationReady = false;

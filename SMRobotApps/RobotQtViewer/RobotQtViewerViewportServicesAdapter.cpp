@@ -1,3 +1,5 @@
+#include "UserCoordinateFrame.h"
+#include <QJsonDocument>
 #include "RobotQtViewerViewportServicesAdapter.h"
 
 #include "ProjectScene.h"
@@ -964,7 +966,8 @@ namespace robot_qt_viewer
         const std::vector<CoatingTrajectoryPreviewPoint>& points,
         bool visible,
         bool showTrajectoryLines,
-        bool showSprayPointFrames)
+        bool showSprayPointFrames,
+        bool showTcpPoints)
     {
         std::vector<ProjectScene::CoatingTrajectoryPreviewPoint> converted;
         converted.reserve(points.size());
@@ -987,23 +990,30 @@ namespace robot_qt_viewer
             target.frameZAxisZ = point.frameZAxisZ;
             target.sprayEnabled = point.sprayEnabled;
             target.startsNewSegment = point.startsNewSegment;
+            target.hasTcpPoint = point.hasTcpPoint;
+            target.tcpPointX = point.tcpPointX;
+            target.tcpPointY = point.tcpPointY;
+            target.tcpPointZ = point.tcpPointZ;
             converted.push_back(target);
         }
         m_viewport.setCoatingTrajectoryPreview(
             converted,
             visible,
             showTrajectoryLines,
-            showSprayPointFrames);
+            showSprayPointFrames,
+            showTcpPoints);
     }
     bool RobotQtViewerVisualizationViewportAdapter::setCoatingTrajectoryPreviewVisible(
         bool visible,
         bool showTrajectoryLines,
-        bool showSprayPointFrames)
+        bool showSprayPointFrames,
+        bool showTcpPoints)
     {
         return m_viewport.setCoatingTrajectoryPreviewVisible(
             visible,
             showTrajectoryLines,
-            showSprayPointFrames);
+            showSprayPointFrames,
+            showTcpPoints);
     }
     void RobotQtViewerVisualizationViewportAdapter::setCoatingPredictionDebugState(
         const CoatingPredictionDebugState& state)
@@ -1292,8 +1302,8 @@ namespace robot_qt_viewer
                 ? QStringLiteral("TCP -> hit: %1 mm\nIncidence: %2 deg").arg(value.distanceMeters*1000.,0,'f',3).arg(value.angleDegrees,0,'f',3)
                 : QStringLiteral("No surface intersection");
             if(value.poseValid) text += jointPose
-                ? QStringLiteral("\n机器人与工具同步")
-                : QStringLiteral("\n无可用关节解，仅显示喷枪位姿");
+                ? QStringLiteral("\n\u673a\u5668\u4eba\u4e0e\u5de5\u5177\u540c\u6b65")
+                : QStringLiteral("\n\u65e0\u53ef\u7528\u5173\u8282\u89e3\uff0c\u4ec5\u663e\u793a\u55b7\u67aa\u4f4d\u59ff");
             metrics->setText(text); metrics->adjustSize(); metrics->raise();
         };
         out.focus = [guarded]() { if(guarded) guarded->focusSprayInspection(); };
@@ -1426,5 +1436,109 @@ namespace robot_qt_viewer
         result.tcpUserTool = source.latest.tcpPose.userTool;
         result.tcpDiagnostic = QString::fromUtf8(source.latest.tcpPose.diagnostic.c_str());
         return result;
+    }
+
+    void RobotQtViewerMotionPlanningViewportAdapter::appendEndEffectorTraceJointPath(const QString& robotId,
+        const std::vector<std::string>& names, const std::vector<std::vector<double>>& samples)
+    {
+        m_viewport.appendEndEffectorTraceJointPath(robotId,names,samples);
+    }
+
+    QJsonObject RobotQtViewerMotionPlanningViewportAdapter::endEffectorTraceState() const
+    {
+        return m_viewport.endEffectorTraceState();
+    }
+
+    bool RobotQtViewerMotionPlanningViewportAdapter::previewProgramTrajectoryDirection(const QJsonObject& record, QString& error)
+    {
+        return m_viewport.previewProgramTrajectoryDirection(record,error);
+    }
+
+    bool RobotQtViewerMotionPlanningViewportAdapter::previewWorkbenchTcpAxis(
+        const QString& axis, const QString& robotId, QString& error)
+    {
+        return m_viewport.previewWorkbenchTcpAxis(axis, robotId, error);
+    }
+
+    void RobotQtViewerMotionPlanningViewportAdapter::setCollisionSprayCenter(const Eigen::Vector3d& position, bool visible)
+    {
+        m_viewport.setCollisionSprayCenter(position, visible);
+    }
+
+    void RobotQtViewerMotionPlanningViewportAdapter::setPredictedTrajectoryKinematics(const QJsonArray& points)
+    {
+        m_viewport.setPredictedTrajectoryKinematics(points);
+    }
+
+    void RobotQtViewerMotionPlanningViewportAdapter::setTrajectoryKinematicsVisibility(
+        bool active, bool speed, bool acceleration)
+    {
+        m_viewport.setTrajectoryKinematicsVisibility(active, speed, acceleration);
+    }
+
+    bool RobotQtViewerMotionPlanningViewportAdapter::setWorkbenchTrajectoryPreview(
+        const QJsonObject& record, bool active, QString& error)
+    {
+        return m_viewport.setWorkbenchTrajectoryPreview(record, active, error);
+    }
+
+    bool RobotQtViewerMotionPlanningViewportAdapter::showProgramTrajectory(const QJsonObject& record, QString& error)
+    {
+        return m_viewport.showProgramTrajectory(record,error);
+    }
+
+    bool RobotQtViewerMotionPlanningViewportAdapter::userCoordinateFrame(simulation_project::TransformDesc& pose) const
+    {
+        pose=robot_qt_viewer::userCoordinateFrame(m_viewport.runtimeDocumentSnapshot());
+        return true;
+    }
+
+    QJsonObject RobotQtViewerMotionPlanningViewportAdapter::userCoordinateFrameState() const
+    {
+        for(const auto& ext:m_viewport.runtimeDocumentSnapshot().extensions) if(ext.key=="rws.user_frame")
+            return QJsonDocument::fromJson(QByteArray::fromStdString(ext.serializedPayload)).object();
+        return {};
+    }
+
+    void RobotQtViewerVisualizationViewportAdapter::setCoatingWorkpieceView(const QString& objectId)
+    {
+        m_viewport.setCoatingWorkpieceView(objectId);
+    }
+
+    void RobotQtViewerCollisionViewportAdapter::setActiveCollisionDetectorOnly(bool enabled)
+    {
+        m_viewport.setActiveCollisionDetectorOnly(enabled);
+    }
+
+    void RobotQtViewerCollisionViewportAdapter::setVirtualBafflesVisible(bool visible)
+    {
+        m_viewport.setVirtualBafflesVisible(visible);
+    }
+
+    bool RobotQtViewerCollisionViewportAdapter::virtualBafflesVisible() const
+    {
+        return m_viewport.virtualBafflesVisible();
+    }
+
+    bool RobotQtViewerAssemblyViewportAdapter::applyTrajectoryMetadataDocument(const simulation_project::ProjectDocument& document)
+    {
+        return m_viewport.applyTrajectoryMetadataDocument(document);
+    }
+
+    bool RobotQtViewerAssemblyViewportAdapter::applyWorkpiecePlacementDocument(
+        const simulation_project::ProjectDocument& document)
+    {
+        return m_viewport.applyUserCoordinateFrameDocument(document);
+    }
+
+    bool RobotQtViewerAssemblyViewportAdapter::mountedToolWorldTransform(
+        const QString& attachmentId, simulation_project::TransformDesc& transform) const
+    {
+        return m_viewport.mountedToolWorldTransform(attachmentId, transform);
+    }
+
+    void RobotQtViewerMotionPlanningViewportAdapter::setNativePlanningPresentation(bool active)
+    {
+        m_viewport.setNativePlanningPresentation(active);
     }
 }

@@ -1407,12 +1407,7 @@ namespace spraythickness::opengl
     std::vector<PeriodicSpraySample> makePeriodicSpraySamples(
         const ThicknessPredictionTask& task)
     {
-        const auto trajectorySamples = task.options.base.trajectorySamplingMode
-                == TrajectorySamplingMode::OriginalPoints
-            ? spraytrajectory::SprayTrajectorySampler::originalSamples(task.trajectory)
-            : spraytrajectory::SprayTrajectorySampler::sample(
-                task.trajectory,
-                task.options.base.timeStep);
+        const auto trajectorySamples = makeThicknessTrajectorySamples(task.trajectory, task.options.base);
         std::vector<PeriodicSpraySample> result;
         if(trajectorySamples.empty()) {
             return result;

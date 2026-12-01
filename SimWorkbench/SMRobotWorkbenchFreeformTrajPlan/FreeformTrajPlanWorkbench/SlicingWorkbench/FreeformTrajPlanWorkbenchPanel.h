@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QWidget>
+#include <QVector>
+#include <QPair>
 #include "SectionSweepWorkbench/SectionSweepParameterPanel.h"
 #include "FreeformTrajPlanWorkbenchExport.h"
 #include <SlicingTrajPlan/FreeformTrajPlanTypes.h>
@@ -55,12 +57,14 @@ namespace smrobot::workbench::freeform
     public:
         explicit FreeformTrajPlanWorkflowPanel(QWidget* parent = nullptr);
         void setModelPath(const QString& path);
+        void setProjectModels(const QVector<QPair<QString, QString>>& workpieces, const QString& selected);
         void setStatus(const QString& message, bool success);
         void arrangeWith(FreeformTrajPlanParameterPanel& parameters);
         void setPlanningMethod(spray_freeform_traj_plan::PlanningMethod method);
 
     signals:
         void importModelRequested(const QString& path);
+        void projectModelRequested(const QString& id);
         void planningMethodRequested(bool uv); // Existing external callers.
         void planningModeRequested(spray_freeform_traj_plan::PlanningMethod method);
         void slicingMethodRequested(bool adaptive);
@@ -68,6 +72,8 @@ namespace smrobot::workbench::freeform
         void workflowActionRequested(spray_freeform_traj_plan::WorkflowAction action);
 
     private:
+        QComboBox* m_projectModels = nullptr;
+        int m_selectedProjectModelIndex = -1;
         QComboBox* m_planningMethod = nullptr;
         QLineEdit* m_modelPath = nullptr;
         QLabel* m_status = nullptr;
@@ -85,6 +91,8 @@ namespace smrobot::workbench::freeform
 
     public:
         explicit FreeformTrajPlanParameterPanel(QWidget* parent = nullptr);
+        void publishParameters();
+        void setConnectionsVisible(bool visible);
         section_sweep::Parameters sectionSweepParameters() const;
         RegionalParameterPanel* regionalPanel() const { return m_regionalPanel; }
     signals:
@@ -110,6 +118,7 @@ namespace smrobot::workbench::freeform
 
     private:
         friend class FreeformTrajPlanWorkflowPanel;
+        QCheckBox* m_connectionsVisible = nullptr;
         QGroupBox* m_visibilityGroup = nullptr;
         QGroupBox* m_tcpGroup = nullptr;
         RegionalParameterPanel* m_regionalPanel = nullptr;

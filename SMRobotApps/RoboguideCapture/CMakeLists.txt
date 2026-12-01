@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.20)
+if(WIN32)
+    find_package(Qt5 5.15 REQUIRED COMPONENTS Network Gui)
+    add_executable(RoboguideCaptureBridge RoboguideCaptureBridge.cpp RoboguideControllerLive.h
+        RoboguideSpeedPdf.cpp RoboguideSpeedPdf.h RoboguideCsvRecord.h RoboguideSynchronousCapture.h)
+    target_compile_features(RoboguideCaptureBridge PRIVATE cxx_std_17)
+    target_link_libraries(RoboguideCaptureBridge PRIVATE Qt5::Network Qt5::Gui ole32 oleaut32 uuid)
+    target_compile_options(RoboguideCaptureBridge PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    copy_runtime_dlls(RoboguideCaptureBridge)
+    deploy_qt(RoboguideCaptureBridge)
+endif()

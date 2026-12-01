@@ -17,6 +17,23 @@ namespace robot_qt_viewer
         const QVector<TranslationEntry>& entries()
         {
             static const QVector<TranslationEntry> value = {
+                {"Spray Footprint Mesh", "喷斑网格加密"},
+                {"Minimum Triangles per Footprint", "单喷斑最少三角形数 N"},
+                {"Spray Height (mm)", "喷涂高度 (mm)"},
+                {"Refine Mesh by Footprint", "按喷斑加密网格"},
+                {"Cancel Mesh Refinement", "取消加密"},
+                {"Preparing the workpiece mesh…", "正在准备工件网格…"},
+                {"Cancelling mesh refinement…", "正在取消加密…"},
+                {"Mesh refinement cancelled.", "已取消网格加密。"},
+                {"Reused the refined mesh.", "已复用加密网格。"},
+                {"Spray footprint mesh ready.", "喷斑加密网格已就绪。"},
+                {"Cleaning the source mesh", "清洗原始网格"},
+                {"Pre-subdividing the mesh", "预细分网格"},
+                {"Building the CGAL mesh", "构建 CGAL 网格"},
+                {"Remeshing and projecting onto the source surface", "重网格化并投影到原曲面"},
+                {"Verifying interior footprint coverage", "验收内部喷斑覆盖"},
+                {"Rebuilding vertices, indices and normals", "重建顶点、索引与法向"},
+                {"Footprint remeshing complete", "喷斑网格加密完成"},
                 {"Thickness Prediction", "厚度预测"},
                 {"Thickness Simulation", "厚度仿真"},
                 {"Algorithm Reproduction", "算法复现"},
@@ -91,7 +108,13 @@ namespace robot_qt_viewer
                 {"Result Validation", "结果验证"},
                 {"Local Debug Display", "局部调试显示"},
                 {"Deposition Model", "沉积模型"},
-                {"Spray direction", "喷涂方向"},
+                {"Spray direction", "喷涂方向（射流）"},
+                {"TCP offset direction", "TCP 偏移方向"},
+                {"TCP offset distance (mm)", "TCP 偏移距离（mm）"},
+                {"Tool-local direction from the original spray point to the TCP.", "从原轨迹喷涂点指向 TCP 的工具局部方向。"},
+                {"TCP Path and Points", "TCP 轨迹和点"},
+                {"Tool-local offset direction. Collision trajectories already contain the TCP pose, so the offset is applied to that pose.",
+                    "在工具局部坐标系中设置偏移方向。碰撞优化轨迹已包含 TCP 位姿，偏移量在该位姿上叠加。"},
                 {"Powder feed direction", "送粉方向"},
                 {"Deposition", "沉积"},
                 {"Trajectory Sampling", "轨迹采样"},
@@ -132,7 +155,7 @@ namespace robot_qt_viewer
                 {"Dense selected region + sparse outside mesh + candidate spray points/vertices", "选定区域密集网格 + 外部稀疏网格 + 候选喷涂点/顶点"},
                 {"Selected local vertices + candidate spray points/vertices + complete-model occlusion BVH", "选定局部顶点 + 候选喷涂点/顶点 + 完整模型遮挡 BVH"},
                 {"Paper Gaussian (GPU)", "论文高斯模型（GPU）"},
-                {"Deposition directions changed. Run prediction to apply them.", "沉积方向已更改，请重新运行厚度预测。"},
+                {"Spray settings changed. Run prediction to apply them.", "喷涂方向或点位设置已更改，请重新运行厚度预测。"},
                 {"Original Points", "原始点"},
                 {"Resample by Time Step", "按时间步重采样"},
                 {"BVH shadow occlusion", "BVH 阴影遮挡"},
@@ -202,6 +225,9 @@ namespace robot_qt_viewer
                 {"Debug Trajectory", "调试轨迹"},
                 {"Select Model File", "选择模型文件"},
                 {"Select Trajectory File", "选择轨迹文件"},
+                {"Select a project trajectory", "选择项目轨迹"},
+                {"Project Trajectories", "项目轨迹列表"},
+                {"Enable This Trajectory", "启用此轨迹"},
                 {"Sampling", "采样方式"},
                 {"Time step", "时间步长"},
                 {"Start Prediction", "开始预测"},
@@ -213,6 +239,10 @@ namespace robot_qt_viewer
                 {"Waypoint Info...", "轨迹点信息..."},
                 {"Set as Prediction Workpiece", "设为预测工件"},
                 {"Show / Hide Model", "显示/隐藏模型"},
+                {"Export Model...", "导出模型…"},
+                {"Exported model to %1", "模型已导出至 %1"},
+                {"Model export failed: %1", "模型导出失败：%1"},
+                {"%1 (Refined)", "%1（加密）"},
                 {"Clear Result", "清空结果"},
                 {"No model loaded.", "尚未加载模型。"},
                 {"No trajectory loaded.", "尚未加载轨迹。"},
@@ -313,7 +343,13 @@ namespace robot_qt_viewer
                 {"Current prediction stored as the reference result.", "当前预测已保存为基准结果。"},
                 {"Reference result cleared.", "基准结果已清空。"},
                 {"Model loaded. Load a trajectory and run thickness prediction.", "模型已加载。请加载轨迹并运行厚度预测。"},
+                {"Robot program trajectory loaded. Timing is estimated from target distances and speeds.", "机器人程序轨迹已加载，时间按目标点间距和速度估算。"},
                 {"Trajectory loaded. Ready for GPU thickness prediction.", "轨迹已加载，可以进行 GPU 厚度预测。"},
+                {"Trajectory loaded in the user coordinate system. Ready for GPU thickness prediction.", "轨迹已按用户坐标系导入，可以进行 GPU 厚度预测。"},
+                {"Cannot import trajectory in the user coordinate system: %1", "无法按用户坐标系导入轨迹：%1"},
+                {"Switch View", "视角转换"},
+                {"Return to Scene View", "返回场景视角"},
+                {"Show only the workpiece and coating data in the user coordinate system.", "以用户坐标系为基准，仅显示工件和涂层分析数据。"},
                 {"Preparing GPU thickness prediction...", "正在准备 GPU 厚度预测..."},
                 {"Canceling GPU thickness prediction...", "正在取消 GPU 厚度预测..."},
                 {"GPU thickness prediction completed in %1 s.", "GPU 厚度预测完成，用时 %1 秒。"},
@@ -358,6 +394,53 @@ namespace robot_qt_viewer
                 ,{"The picked object is not a workpiece.", "拾取的对象不是工件。"}
                 ,{"Simulation export failed: ", "仿真导出失败："}
                 ,{"Simulation thickness exported to ", "仿真厚度已导出到 "}
+                ,{"Speed Optimization", "速度优化"}
+                ,{"Trajectory Speed Optimization", "轨迹速度优化"}
+                ,{"Optimize single-pass and per-segment spray speeds for uniform coating thickness.", "基于单道沉积模型与 TCP 偏移优化各段喷涂速度，使涂层厚度均匀。"}
+                ,{"All spray passes (per-pass 1D)", "全部喷涂道次（逐道独立优化）"}
+                ,{"Optimize total coating thickness with multi-pass surface flux and FANUC 8 ms speed locks.", "\u6309\u591a\u9053\u9762\u901a\u91cf\u4e0e\u53d1\u90a3\u79d1 8 ms \u6574\u6570\u62cd\u4f18\u5316\u603b\u819c\u539a\u3002"}
+                ,{"All spray passes (surface flux)", "\u5168\u90e8\u55b7\u6d82\u9053\uff08\u8054\u5408\u9762\u901a\u91cf\uff09"}
+                ,{"Reference speed and spacing", "\u6309\u57fa\u51c6\u901f\u5ea6\u4e0e\u9053\u95f4\u8ddd\u8ba1\u7b97"}
+                ,{"Explicit total thickness", "\u6307\u5b9a\u603b\u819c\u539a"}
+                ,{"Total thickness target", "\u76ee\u6807\u603b\u819c\u539a"}
+                ,{"Nominal track spacing", "\u540d\u4e49\u9053\u95f4\u8ddd"}
+                ,{"Automatic", "\u81ea\u52a8"}
+                ,{"Run thickness prediction after optimization", "\u4f18\u5316\u540e\u8fd0\u884c\u539a\u5ea6\u9884\u6d4b"}
+                ,{"Multi-pass surface flux / FANUC 8 ms", "\u591a\u9053\u9762\u901a\u91cf / \u53d1\u90a3\u79d1 8 ms"}
+                ,{"Track spacing", "\u540d\u4e49\u9053\u95f4\u8ddd"}
+                ,{"measured", "\u5b9e\u6d4b"}
+                ,{"Spray time", "\u55b7\u6d82\u8017\u65f6"}
+                ,{"locked commands", "\u9501\u6863\u6307\u4ee4\u901f\u5ea6"}
+                ,{"Single selected pass", "指定单条道次"}
+                ,{"Reference nominal pass", "对齐基准法向单道厚度"}
+                ,{"Explicit pass thickness", "指定单道目标厚度"}
+                ,{"Optimization scope", "优化范围"}
+                ,{"Target pass index", "目标道次序号"}
+                ,{"Thickness target", "目标设定"}
+                ,{"Reference speed", "基准速度"}
+                ,{"Single-pass target", "单道目标厚度"}
+                ,{"Min speed", "最小速度"}
+                ,{"Max speed", "最大速度"}
+                ,{"Max acceleration", "最大加速度"}
+                ,{"Quadrature step", "积分采样步长"}
+                ,{"Smoothness weight", "平滑权重"}
+                ,{"Optimize Trajectory Speeds", "开始速度优化"}
+                ,{"Optimize && Predict Thickness", "优化并预测厚度"}
+                ,{"Optimize & Predict Thickness", "优化并预测厚度"}
+                ,{"Restore Original Speeds", "恢复原始速度"}
+                ,{"Export Speed Result...", "导出优化结果..."}
+                ,{"Export Speed Optimization Result", "导出速度优化结果"}
+                ,{"Speed Matrix CSV", "速度矩阵 CSV"}
+                ,{"Timed Trajectory", "带时间戳轨迹"}
+                ,{"PAQ Trajectory", "PAQ 轨迹"}
+                ,{"ABB RAPID Module", "ABB RAPID 模块"}
+                ,{"FANUC LS Program", "FANUC LS 程序"}
+                ,{"Replace existing file?", "覆盖已有文件？"}
+                ,{"Show Output", "查看输出"}
+                ,{"Load a model and trajectory, configure TCP offset, then optimize pass speeds.", "请加载模型与轨迹，确认喷涂方向与 TCP 偏移后执行速度优化。"}
+                ,{"Trajectory speed optimization mode active.", "轨迹速度优化模式已激活。"}
+                ,{"Original trajectory speeds restored. Timing recalculated.", "已恢复原始轨迹速度并重算时间。"}
+                ,{"Speed optimization completed.", "轨迹速度优化已完成。"}
                 ,{"Failed to start spray simulation.", "无法启动喷涂仿真。"}
                 ,{"Failed to re-apply the thickness overlay.", "重新应用厚度覆盖层失败。"}
             };

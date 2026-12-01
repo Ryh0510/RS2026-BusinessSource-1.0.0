@@ -1,6 +1,7 @@
 #pragma once
 class QMenu;
 class QJsonObject;
+class QJsonArray;
 class QContextMenuEvent;
 #include <AssetCore/ModelDesc.h>
 
@@ -14,6 +15,7 @@ class QContextMenuEvent;
 #include <QPoint>
 #include <QString>
 #include <QStringList>
+#include <QJsonObject>
 
 #include <cstddef>
 #include <chrono>
@@ -110,6 +112,8 @@ public:
         double value);
     bool setRobotJointValues(const QString& robotId,
         const std::vector<std::string>& jointNames, const std::vector<double>& values);
+    bool setRobotControllerJointValuesByDof(const QString& preferredRobotId,
+        const std::vector<double>& values, QString* matchedRobotId = nullptr);
     bool setRobotJointValuesByDof(const std::vector<double>& values, QString* matchedRobotId = nullptr);
     // GUI presentation fence; does not change robot/runtime state.
     quint64 requestFramePresentation();
@@ -167,18 +171,35 @@ public:
         const QString& linkName) const;
     std::vector<ProjectScene::CollisionDetectorInfo> collisionDetectors() const;
     bool collisionQueriesEnabled() const;
+    void setNativePlanningPresentation(bool active);
+    std::string virtualBaffleStatus();
+    bool virtualBafflesVisible() const;
+    void setVirtualBafflesVisible(bool visible);
     bool setCollisionQueriesEnabled(bool enabled);
     bool setActiveCollisionDetector(const QString& id);
+    void setActiveCollisionDetectorOnly(bool enabled);
     bool refreshCollisionDetectorNearest(const QString& id);
     bool setCollisionDetectorEnabled(const QString& id, bool enabled);
     bool setCollisionDetectorVisible(const QString& id, bool visible);
     bool updateCollisionDetectorRuntimeOptions(const simulation_project::CollisionDetectorDesc& desc);
+    bool applyToolTcpDocument(const simulation_project::ProjectDocument& document);
+    void setToolTcpPreview(const QString& attachmentId, const simulation_project::TransformDesc& pose);
+    void clearToolTcpPreview();
+    void setSelectedToolTcp(const QString& assetId, const QString& frameId);
     bool applyUserCoordinateFrameDocument(const simulation_project::ProjectDocument& document);
-    bool loadTrajectoryRecord(const QJsonObject& trajectory, QString& error);
+    bool applyTrajectoryMetadataDocument(const simulation_project::ProjectDocument& document);
+    bool loadTrajectoryRecord(const QJsonObject& trajectory, QString& error, bool show = true);
+    bool hideStoredTrajectory(const QString& id, QString& error);
     bool showStoredTrajectory(const QString& id, QString& error);
     bool deleteStoredTrajectory(const QString& id, QString& error);
     bool previewSprayDirection(const QJsonObject& trajectory, QString& error);
     bool renderTrajectoryRecord(const QJsonObject& trajectory, QString& error);
+    bool showProgramTrajectory(const QJsonObject& trajectory, QString& error);
+    void setCollisionSprayCenter(const Eigen::Vector3d& position, bool visible);
+    bool setWorkbenchTrajectoryPreview(const QJsonObject& trajectory, bool active, QString& error);
+    bool previewWorkbenchTcpAxis(const QString& axis, const QString& robotId, QString& error);
+    bool previewProgramTrajectoryDirection(const QJsonObject& trajectory, QString& error);
+    std::vector<ProjectScene::CoatingTrajectoryPreviewPoint> trajectoryPreviewPoints() const;
     bool rebuildCollisionDetectorsFromDocument(const simulation_project::ProjectDocument& document);
     simulation_project::ProjectDocument runtimeDocumentSnapshot() const;
     bool removeCollisionDetector(const QString& id);
@@ -230,6 +251,8 @@ public:
     RobotCollisionRobotSummary robotCollisionSummary(
         const QString& robotId) const;
     std::vector<ProjectScene::MountedAttachmentInfo> mountedAttachments() const;
+    bool mountedToolWorldTransform(const QString& attachmentId,
+        simulation_project::TransformDesc& transform) const;
     std::vector<ProjectScene::ToolAttachmentInfo> toolAttachments() const;
     bool robotLinkTransform(const std::string& robotId, const std::string& linkName,
         simulation_project::TransformDesc& transform) const;
@@ -251,6 +274,11 @@ public:
     void clearTelemetryEndEffectorTrace();
     void appendTelemetryEndEffectorTraceSample(const QString& robotId);
     ProjectScene::SprayMeasurement sprayMeasurementAtPose(const Eigen::Isometry3d& tcp, const QString& targetId, bool negativeZ) const;
+    QJsonObject endEffectorTraceState() const;
+    void setTrajectoryKinematicsVisibility(bool active, bool speed, bool acceleration);
+    void setPredictedTrajectoryKinematics(const QJsonArray& points);
+    void appendEndEffectorTraceJointPath(const QString& robotId,
+        const std::vector<std::string>& jointNames, const std::vector<std::vector<double>>& samples);
     ProjectScene::SprayMeasurement sprayMeasurement(const QString& robotId) const;
     ProjectScene::SprayMeasurement sprayMeasurement(const QString& robotId, const QString& targetId) const;
     std::vector<ProjectScene::RobotLinkMaterialInfo> robotLinkMaterials(
@@ -274,11 +302,13 @@ public:
         const std::vector<ProjectScene::CoatingTrajectoryPreviewPoint>& points,
         bool visible,
         bool showTrajectoryLines = true,
-        bool showSprayPointFrames = true);
+        bool showSprayPointFrames = true,
+        bool showTcpPoints = false);
     bool setCoatingTrajectoryPreviewVisible(
         bool visible,
         bool showTrajectoryLines = true,
-        bool showSprayPointFrames = true);
+        bool showSprayPointFrames = true,
+        bool showTcpPoints = false);
     void setCoatingPredictionDebugState(
         const ProjectScene::CoatingPredictionDebugState& state);
     void setCoatingPredictionDebugVisibility(
@@ -289,6 +319,7 @@ public:
         const std::unordered_map<std::string, bool>& visibility);
     void clearCoatingModelVisibility(const QString& objectId);
     void setCoatingAnalysisView(bool active);
+    void setCoatingWorkpieceView(const QString& objectId);
     void focusCoatingObject(const QString& objectId, double duration = 0.3);
     void beginCoatingSurfacePick();
     bool applySurfaceScalarOverlay(
@@ -297,10 +328,12 @@ public:
         bool blackOutsideRange = false);
     bool setSurfaceScalarOverlayVisible(const QString& objectId, bool visible);
     bool clearSurfaceScalarOverlay(const QString& objectId);
+    void setFreeformPlanningViewActive(bool active);
     bool setSceneObjectVisibilityOverride(const QString& objectId, bool visible);
     bool clearSceneObjectVisibilityOverride(const QString& objectId);
     void clearSceneObjectVisibilityOverrides();
     bool sceneObjectVisible(const QString& objectId, bool& visible) const;
+    bool sceneRobotVisible(const QString& robotId, bool& visible) const;
     void setTrajectoryControlPointOverlay(
         const QString& trajectoryId,
         const std::vector<simulation_project::TransformDesc>& controlPoints, bool showPoints = true, bool showOrientations = false);
@@ -388,6 +421,10 @@ protected:
     void keyPressEvent(QKeyEvent* event) override;
 
 private:
+    void showCoatingContextMenu(const QPoint& globalPosition);
+    bool trajectoryWorldTransform(const QJsonObject& trajectory, Eigen::Isometry3d& world, QString& error) const;
+    bool refreshStoredTrajectoryPreview(QString& error, bool discardTransient = false);
+    bool updateWorkbenchTcpAxis(QString& error);
     using Clock = std::chrono::steady_clock;
 
     void releaseScene() noexcept;
@@ -419,7 +456,23 @@ private:
     std::size_t m_linkCount = 0;
     std::size_t m_jointCount = 0;
     std::unique_ptr<ProjectScene> m_scene;
+    bool m_collisionQueriesSuspended = false;
+    bool m_freeformPlanningViewActive = false;
+    bool m_nativePlanningPresentation = false;
+    bool m_coatingTrajectoryPreviewOwned = false;
+    QJsonObject m_programTrajectoryPreview;
+    bool m_workbenchTrajectoryPreviewActive = false;
+    QString m_workbenchTcpAxis;
+    QString m_workbenchTcpRobot;
+    bool m_programTrajectoryHidden = false;
+    bool m_runKinematicsActive = false;
+    bool m_runSpeedLabelsVisible = false;
+    bool m_runAccelerationLabelsVisible = false;
+    std::vector<ProjectScene::CoatingTrajectoryPreviewPoint> m_predictedKinematicsLabels;
+    Eigen::Isometry3d m_programTrajectoryWorld = Eigen::Isometry3d::Identity();
+    bool m_programTrajectoryWorldValid = false;
     friend class RwsPythonBridge;
+    friend class RwsRemoteFeatureBridge;
     simulation_project::ColorDesc m_defaultBackgroundColor;
     ProjectSceneEnvironmentPreset m_environmentPreset = ProjectSceneEnvironmentPreset::Factory;
     ProjectSceneEnvironmentSelection m_environmentSelection;
@@ -436,6 +489,7 @@ private:
     QPoint m_lastMousePos;
     QPoint m_mousePressPos;
     bool m_cameraDraggedSincePress = false;
+    bool m_rightClickPending = false;
     QString m_lastError;
     Clock::time_point m_startTime;
     ProjectSceneInteractionMode m_interactionMode = ProjectSceneInteractionMode::Browse;

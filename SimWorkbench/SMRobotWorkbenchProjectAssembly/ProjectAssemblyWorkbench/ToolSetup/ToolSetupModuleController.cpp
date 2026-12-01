@@ -573,6 +573,10 @@ namespace robot_qt_viewer
             view.mountFrameNameEditorEnabled = true;
             view.mountTransformEditorVisible = true;
             view.mountTransformEditorEnabled = true;
+            // Frame editing must not submit editors on the hidden device tabs.
+            view.attachmentInstanceEditorVisible = false;
+            view.attachmentOffsetEditorVisible = false;
+            view.assetEditorVisible = false;
             if(view.mountTransformEditorTitle.isEmpty()) {
                 view.mountTransformEditorTitle = QStringLiteral("Frame Transform");
             }
@@ -738,8 +742,20 @@ namespace robot_qt_viewer
             selectedMountId == m_mountFrameTask->activeEditId()) {
             selectedMount = &m_mountFrameTask->snapshot();
         }
-        const simulation_project::MountedAttachmentDesc* attachment =
-            findMountedAttachmentDesc(m_context.document(), attachmentId.toStdString());
+        const bool mountOnlyTask = hasMountTransform &&
+            !hasAttachmentInstance && !hasAttachmentOffset && !hasToolAsset;
+        // The device combo can retain a selection while the frame editor is open.
+        // Route frame-only tasks independently of that unrelated selection.
+        const simulation_project::MountedAttachmentDesc* attachment = mountOnlyTask
+            ? nullptr
+            : findMountedAttachmentDesc(m_context.document(), attachmentId.toStdString());
+        // A project mutation replaces the document; never retain a document pointer
+        // across the mount update below.
+        const simulation_project::MountedAttachmentDesc attachmentSnapshot = attachment != nullptr
+            ? *attachment : simulation_project::MountedAttachmentDesc();
+        if(attachment != nullptr) {
+            attachment = &attachmentSnapshot;
+        }
         if(attachment == nullptr) {
             if(hasAttachmentInstance || hasAttachmentOffset) {
                 emit statusMessageRequested("Select an attachment first.", 3000);

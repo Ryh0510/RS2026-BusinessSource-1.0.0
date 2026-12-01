@@ -156,8 +156,26 @@ namespace robot_qt_viewer
             actionScope == SceneExplorerActionScope::ProjectAssembly;
         const bool showCollisionActions =
             actionScope == SceneExplorerActionScope::CollisionConfig;
+        if(showProjectAssemblyActions && node.kind == SceneExplorerNodeKind::ToolTcp) {
+            const auto add = [&](const QString& label, ContextMenuActionKind kind) {
+                model.actions.push_back(makeActionView(label, kind, node, displayName, robotLinks,
+                    true, false, collisionMember, false));
+            };
+            add(QStringLiteral("\u542f\u7528"), ContextMenuActionKind::EnableToolTcp);
+            add(QStringLiteral("\u4fee\u6539 TCP\u2026"), ContextMenuActionKind::EditToolTcp);
+            add(QStringLiteral("\u663e\u793a\u5750\u6807\u7cfb"), ContextMenuActionKind::ShowToolTcp);
+            add(QStringLiteral("\u9690\u85cf\u5750\u6807\u7cfb"), ContextMenuActionKind::HideToolTcp);
+            add(QStringLiteral("\u5220\u9664 TCP\u2026"), ContextMenuActionKind::DeleteToolTcp);
+            return model;
+        }
+        if(showProjectAssemblyActions && node.kind == SceneExplorerNodeKind::ToolAsset && node.linkName == "tool") {
+            model.actions.push_back(makeActionView(QStringLiteral("\u6dfb\u52a0 TCP \u5750\u6807\u7cfb\u2026"), ContextMenuActionKind::AddToolTcp,
+                node, displayName, robotLinks, true, false, collisionMember, false));
+        }
         if(node.kind == SceneExplorerNodeKind::Trajectory) {
+            model.actions.push_back(makeActionView(QStringLiteral("\u542f\u7528\u6b64\u8f68\u8ff9"),ContextMenuActionKind::EnableTrajectory,node,displayName,robotLinks,true,false,collisionMember,false));
             model.actions.push_back(makeActionView(QStringLiteral("\u663e\u793a\u6b64\u8f68\u8ff9"),ContextMenuActionKind::ShowTrajectory,node,displayName,robotLinks,true,false,collisionMember,false));
+            model.actions.push_back(makeActionView(QStringLiteral("\u9690\u85cf\u8f68\u8ff9"),ContextMenuActionKind::HideTrajectory,node,displayName,robotLinks,true,false,collisionMember,false));
             model.actions.push_back(makeActionView(QStringLiteral("\u5bfc\u51fa\u8f68\u8ff9..."),ContextMenuActionKind::ExportTrajectory,node,displayName,robotLinks,true,false,collisionMember,false));
             model.actions.push_back(makeActionView(QStringLiteral("\u5220\u9664\u8f68\u8ff9"),ContextMenuActionKind::DeleteTrajectory,node,displayName,robotLinks,true,false,collisionMember,false));
             return model;
@@ -471,7 +489,7 @@ namespace robot_qt_viewer
             node.kind == SceneExplorerNodeKind::Link ||
             node.kind == SceneExplorerNodeKind::RobotMount ||
             node.kind == SceneExplorerNodeKind::ToolAttachment ||
-            node.kind == SceneExplorerNodeKind::ToolAsset;
+            node.kind == SceneExplorerNodeKind::ToolAsset || node.kind == SceneExplorerNodeKind::ToolTcp;
     }
 
     bool SceneTreeIntentController::isEntityActionable(const SceneExplorerNodeRef& node)

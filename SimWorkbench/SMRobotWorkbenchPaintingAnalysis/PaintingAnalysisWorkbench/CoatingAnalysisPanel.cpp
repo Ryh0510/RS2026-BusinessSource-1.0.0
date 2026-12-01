@@ -12,12 +12,14 @@
 #include <QGroupBox>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QLabel>
 #include <QLineEdit>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSizePolicy>
+#include <SprayThicknessPrediction/SprayFootprintRemesher.h>
 #include <QSpinBox>
 #include <QTabBar>
 #include <QVBoxLayout>
@@ -438,6 +440,12 @@ namespace robot_qt_viewer
         m_modeTabBar->addTab(QStringLiteral("Thickness Prediction"));
         m_modeTabBar->addTab(QStringLiteral("Thickness Simulation"));
         m_modeTabBar->addTab(QStringLiteral("Algorithm Reproduction"));
+        const int speedOptTabIndex = m_modeTabBar->addTab(
+            QIcon(QStringLiteral(":/RobotQtViewer/icons/ribbon/trajectory_optimization.png")),
+            QStringLiteral("Speed Optimization"));
+        m_modeTabBar->setTabToolTip(
+            speedOptTabIndex,
+            QStringLiteral("Optimize total coating thickness with multi-pass surface flux and FANUC 8 ms speed locks."));
         rootLayout->insertWidget(0, m_modeTabBar);
 
         // Workpiece selection.
@@ -494,6 +502,22 @@ namespace robot_qt_viewer
         dataLayout->addWidget(m_openTrajectoryButton, 0, 1);
         dataLayout->addWidget(m_selectModelButton, 1, 0);
         dataLayout->addWidget(m_selectTrajectoryButton, 1, 1);
+        m_workpieceViewButton = new QPushButton(QStringLiteral("Switch View"), dataGroup);
+        m_workpieceViewButton->setObjectName(QStringLiteral("coatingWorkpieceView"));
+        m_workpieceViewButton->setCheckable(true);
+        m_workpieceViewButton->setToolTip(QStringLiteral("Show only the workpiece and coating data in the user coordinate system."));
+        dataLayout->addWidget(m_workpieceViewButton, 3, 0, 1, 2);
+        m_projectTrajectoryCombo = new QComboBox(dataGroup);
+        m_projectTrajectoryCombo->setObjectName(QStringLiteral("coatingProjectTrajectory"));
+        m_projectTrajectoryCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        m_projectTrajectoryCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        dataLayout->addWidget(m_projectTrajectoryCombo, 2, 0, 1, 2);
+        connect(m_projectTrajectoryCombo, QOverload<int>::of(&QComboBox::activated), this,
+            [this](int index) {
+                emit projectTrajectorySelected(m_projectTrajectoryCombo->itemData(index).toString());
+            });
+        connect(m_workpieceViewButton, &QPushButton::toggled,
+            this, &CoatingAnalysisPanel::workpieceViewToggled);
         rootLayout->addWidget(dataGroup);
         m_sharedSections.push_back(dataGroup);
         connect(m_openModelButton, &QPushButton::clicked,
@@ -516,6 +540,18 @@ namespace robot_qt_viewer
             static_cast<int>(spraythickness::ThicknessModelKind::PaperGaussian));
         m_sprayDirectionCombo = new QComboBox(algorithmGroup);
         m_powderFeedDirectionCombo = new QComboBox(algorithmGroup);
+        m_sprayDirectionCombo->setObjectName(QStringLiteral("coatingSprayDirection"));
+        m_sprayPointOffsetSpinBox = new QDoubleSpinBox(algorithmGroup);
+        m_sprayPointOffsetSpinBox->setObjectName(QStringLiteral("coatingSprayPointOffsetMm"));
+        m_sprayPointOffsetSpinBox->setDecimals(3);
+        m_sprayPointOffsetSpinBox->setRange(0.0, 100000.0);
+        m_sprayPointOffsetSpinBox->setSingleStep(1.0);
+        m_sprayPointOffsetSpinBox->setKeyboardTracking(false);
+        m_tcpOffsetDirectionCombo = new QComboBox(algorithmGroup);
+        m_tcpOffsetDirectionCombo->setObjectName(QStringLiteral("coatingTcpOffsetDirection"));
+        populateLocalAxisCombo(*m_tcpOffsetDirectionCombo, PositiveZ);
+        m_tcpOffsetDirectionCombo->setToolTip(QStringLiteral(
+            "Tool-local offset direction. Collision trajectories already contain the TCP pose, so the offset is applied to that pose."));
         populateLocalAxisCombo(*m_sprayDirectionCombo, PositiveZ);
         populateLocalAxisCombo(*m_powderFeedDirectionCombo, PositiveY);
         auto* algorithmForm = new QFormLayout();
@@ -524,6 +560,8 @@ namespace robot_qt_viewer
         algorithmForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
         algorithmForm->addRow(QStringLiteral("Model"), m_algorithmCombo);
         algorithmForm->addRow(QStringLiteral("Spray direction"), m_sprayDirectionCombo);
+        algorithmForm->addRow(QStringLiteral("TCP offset direction"), m_tcpOffsetDirectionCombo);
+        algorithmForm->addRow(QStringLiteral("TCP offset distance (mm)"), m_sprayPointOffsetSpinBox);
         algorithmForm->addRow(
             QStringLiteral("Powder feed direction"), m_powderFeedDirectionCombo);
         m_curveWidget = new DepositionCurveWidget(algorithmGroup);
@@ -531,7 +569,7 @@ namespace robot_qt_viewer
         algorithmLayout->addLayout(algorithmForm);
         algorithmLayout->addWidget(m_curveWidget);
         rootLayout->addWidget(algorithmGroup);
-        m_predictionSections.push_back(algorithmGroup);
+        m_depositionGeometrySections.push_back(algorithmGroup);
         connect(m_algorithmCombo,
             QOverload<int>::of(&QComboBox::currentIndexChanged),
             this,
@@ -541,15 +579,20 @@ namespace robot_qt_viewer
             this,
             [this]() {
                 ensurePowderFeedDirectionValid();
-                emit depositionDirectionsChanged();
+                emit depositionGeometryChanged();
             });
         connect(m_powderFeedDirectionCombo,
             QOverload<int>::of(&QComboBox::currentIndexChanged),
             this,
             [this]() {
                 ensurePowderFeedDirectionValid();
-                emit depositionDirectionsChanged();
+                emit depositionGeometryChanged();
             });
+
+        connect(m_sprayPointOffsetSpinBox, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, &CoatingAnalysisPanel::depositionGeometryChanged);
+        connect(m_tcpOffsetDirectionCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &CoatingAnalysisPanel::depositionGeometryChanged);
 
         // Trajectory sampling.
         auto* samplingGroup = new QGroupBox(QStringLiteral("Trajectory Sampling"), this);
@@ -565,15 +608,61 @@ namespace robot_qt_viewer
         m_trajectorySamplingCombo->addItem(
             QStringLiteral("Resample by Time Step"),
             static_cast<int>(spraythickness::TrajectorySamplingMode::ResampleByTimeStep));
+        m_trajectorySamplingCombo->setCurrentIndex(m_trajectorySamplingCombo->findData(
+            static_cast<int>(spraythickness::TrajectorySamplingMode::ResampleByTimeStep)));
         m_timeStepSpinBox = new QDoubleSpinBox(samplingGroup);
+        m_timeStepSpinBox->setObjectName(QStringLiteral("coatingTimeStepSeconds"));
         m_timeStepSpinBox->setDecimals(6);
         m_timeStepSpinBox->setRange(0.000101, 1.0);
-        m_timeStepSpinBox->setSingleStep(0.01);
-        m_timeStepSpinBox->setValue(5.0e-3);
+        m_timeStepSpinBox->setSingleStep(0.001);
+        m_timeStepSpinBox->setValue(0.005);
         m_timeStepSpinBox->setSuffix(QStringLiteral(" s"));
+        m_kinematicModeCombo = new QComboBox(samplingGroup);
+        m_kinematicModeCombo->setObjectName(QStringLiteral("coatingKinematicMode"));
+        m_kinematicModeCombo->addItem(QStringLiteral("CNTv2"),
+            static_cast<int>(spraytrajectory::TrajectoryKinematicMode::CNTv2));
+        m_kinematicModeCombo->addItem(QStringLiteral("CNTv1"),
+            static_cast<int>(spraytrajectory::TrajectoryKinematicMode::CNTv1));
+        m_kinematicModeCombo->addItem(QStringLiteral("\u7406\u60f3\u6052\u901f\u7ebf\u6027\u63d2\u503c"),
+            static_cast<int>(spraytrajectory::TrajectoryKinematicMode::IdealLinear));
+        m_kinematicModeCombo->setCurrentIndex(m_kinematicModeCombo->findData(
+            static_cast<int>(spraytrajectory::TrajectoryKinematicMode::IdealLinear)));
+        m_fanucTimeStepLabel = new QLabel(QStringLiteral("0.004000 s"), samplingGroup);
+        m_fanucAccSpinBox = new QSpinBox(samplingGroup);
+        m_fanucAccSpinBox->setRange(1, 200);
+        m_fanucAccSpinBox->setValue(100);
+        m_fanucAccSpinBox->setSuffix(QStringLiteral(" %"));
+        m_fanucOverrideSpinBox = new QDoubleSpinBox(samplingGroup);
+        m_fanucOverrideSpinBox->setRange(0.1, 100.0);
+        m_fanucOverrideSpinBox->setDecimals(1);
+        m_fanucOverrideSpinBox->setValue(100.0);
+        m_fanucOverrideSpinBox->setSuffix(QStringLiteral(" %"));
         samplingForm->addRow(QStringLiteral("Sampling"), m_trajectorySamplingCombo);
-        samplingForm->addRow(QStringLiteral("Time step"), m_timeStepSpinBox);
-        m_timeStepLabel = samplingForm->labelForField(m_timeStepSpinBox);
+        samplingForm->addRow(QStringLiteral("Interpolation"), m_kinematicModeCombo);
+        const spraytrajectory::FanucCntV2Options cntDefaults;
+        m_cntItpMs = new QDoubleSpinBox(samplingGroup);
+        m_cntItpMs->setRange(0.1, 1000.0);
+        m_cntItpMs->setValue(cntDefaults.itp_ms);
+        m_cntItpMs->setSuffix(QStringLiteral(" ms"));
+        m_cntFilterN1 = new QSpinBox(samplingGroup);
+        m_cntFilterN2 = new QSpinBox(samplingGroup);
+        for(auto* width : {m_cntFilterN1, m_cntFilterN2}) {
+            width->setRange(1, 10000);
+        }
+        m_cntFilterN1->setValue(static_cast<int>(cntDefaults.filter_n1));
+        m_cntFilterN2->setValue(static_cast<int>(cntDefaults.filter_n2));
+        samplingForm->addRow(QStringLiteral("CNTv2 ITP"), m_cntItpMs);
+        samplingForm->addRow(QStringLiteral("CNTv2 FIR N1"), m_cntFilterN1);
+        samplingForm->addRow(QStringLiteral("CNTv2 FIR N2"), m_cntFilterN2);
+        auto* timeStepField = new QWidget(samplingGroup);
+        auto* timeStepLayout = new QHBoxLayout(timeStepField);
+        timeStepLayout->setContentsMargins(0, 0, 0, 0);
+        timeStepLayout->addWidget(m_timeStepSpinBox);
+        timeStepLayout->addWidget(m_fanucTimeStepLabel);
+        samplingForm->addRow(QStringLiteral("Time step"), timeStepField);
+        samplingForm->addRow(QStringLiteral("ACC multiplier"), m_fanucAccSpinBox);
+        samplingForm->addRow(QStringLiteral("Override"), m_fanucOverrideSpinBox);
+        m_timeStepLabel = samplingForm->labelForField(timeStepField);
         rootLayout->addWidget(samplingGroup);
         m_sharedSections.push_back(samplingGroup);
         rootLayout->removeWidget(m_reproductionGroup);
@@ -585,6 +674,8 @@ namespace robot_qt_viewer
             [this](int) {
                 updateTrajectorySamplingUi();
             });
+        connect(m_kinematicModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &CoatingAnalysisPanel::updateTrajectorySamplingUi);
 
         // Computation options.
         auto* optionsGroup = new QGroupBox(QStringLiteral("Options"), this);
@@ -602,7 +693,128 @@ namespace robot_qt_viewer
         optionsLayout->addWidget(m_historyCheckBox);
         optionsLayout->addWidget(m_autoFlipBackFacingNormalsCheckBox);
         rootLayout->addWidget(optionsGroup);
-        m_predictionSections.push_back(optionsGroup);
+        m_depositionGeometrySections.push_back(optionsGroup);
+
+        m_speedOptimizationGroup = new QGroupBox(QStringLiteral("Trajectory Speed Optimization"), this);
+        auto* speedOptLayout = new QVBoxLayout(m_speedOptimizationGroup);
+        speedOptLayout->setContentsMargins(8, 6, 8, 6);
+        speedOptLayout->setSpacing(4);
+        auto* speedOptForm = new QFormLayout();
+        speedOptForm->setHorizontalSpacing(6);
+        speedOptForm->setVerticalSpacing(4);
+        speedOptForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+
+        m_speedOptScopeCombo = new QComboBox(m_speedOptimizationGroup);
+        m_speedOptScopeCombo->addItem(QStringLiteral("All spray passes (surface flux)"), -1);
+        m_speedOptScopeCombo->addItem(QStringLiteral("Single selected pass"), 0);
+        m_speedOptScopeCombo->setMinimumWidth(0);
+        m_speedOptScopeCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+
+        m_speedOptPassIndexSpinBox = new QSpinBox(m_speedOptimizationGroup);
+        m_speedOptPassIndexSpinBox->setRange(0, 0);
+        m_speedOptPassIndexSpinBox->setValue(0);
+        m_speedOptPassIndexSpinBox->setMinimumWidth(0);
+        m_speedOptPassIndexSpinBox->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+
+        m_speedOptTargetModeCombo = new QComboBox(m_speedOptimizationGroup);
+        m_speedOptTargetModeCombo->addItem(
+            QStringLiteral("Reference speed and spacing"),
+            static_cast<int>(sprayoptimization::PassTargetThicknessMode::ReferenceNominal));
+        m_speedOptTargetModeCombo->addItem(
+            QStringLiteral("Explicit total thickness"),
+            static_cast<int>(sprayoptimization::PassTargetThicknessMode::ExplicitThickness));
+        m_speedOptTargetModeCombo->setMinimumWidth(0);
+        m_speedOptTargetModeCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+
+        const auto makeSpeedSpin = [this](double minVal, double maxVal, double val,
+                                          int decimals, double step, const QString& suffix) {
+            auto* spin = new QDoubleSpinBox(m_speedOptimizationGroup);
+            spin->setRange(minVal, maxVal);
+            spin->setDecimals(decimals);
+            spin->setSingleStep(step);
+            spin->setValue(val);
+            spin->setSuffix(suffix);
+            spin->setMinimumWidth(0);
+            spin->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+            return spin;
+        };
+        m_speedOptReferenceSpeedSpinBox =
+            makeSpeedSpin(1.0, 5000.0, 500.0, 1, 10.0, QStringLiteral(" mm/s"));
+        m_speedOptTargetThicknessSpinBox =
+            makeSpeedSpin(0.1, 5000.0, 20.0, 2, 1.0, QStringLiteral(" um"));
+        m_speedOptMinSpeedSpinBox =
+            makeSpeedSpin(1.0, 5000.0, 150.0, 1, 10.0, QStringLiteral(" mm/s"));
+        m_speedOptMaxSpeedSpinBox =
+            makeSpeedSpin(1.0, 5000.0, 650.0, 1, 10.0, QStringLiteral(" mm/s"));
+        m_speedOptSpacingSpinBox =
+            makeSpeedSpin(0.0, 1000.0, 0.0, 2, 0.1, QStringLiteral(" mm"));
+        m_speedOptSpacingSpinBox->setSpecialValueText(QStringLiteral("Automatic"));
+        m_speedOptSampleStepSpinBox =
+            makeSpeedSpin(0.2, 50.0, 1.5, 2, 0.25, QStringLiteral(" mm"));
+        m_speedOptSmoothnessSpinBox =
+            makeSpeedSpin(0.0, 5.0, 0.02, 3, 0.005, QString());
+
+        speedOptForm->addRow(QStringLiteral("Optimization scope"), m_speedOptScopeCombo);
+        speedOptForm->addRow(QStringLiteral("Target pass index"), m_speedOptPassIndexSpinBox);
+        m_speedOptPassIndexLabel = speedOptForm->labelForField(m_speedOptPassIndexSpinBox);
+        speedOptForm->addRow(QStringLiteral("Thickness target"), m_speedOptTargetModeCombo);
+        speedOptForm->addRow(QStringLiteral("Reference speed"), m_speedOptReferenceSpeedSpinBox);
+        m_speedOptRefSpeedLabel = speedOptForm->labelForField(m_speedOptReferenceSpeedSpinBox);
+        speedOptForm->addRow(QStringLiteral("Total thickness target"), m_speedOptTargetThicknessSpinBox);
+        m_speedOptTargetThicknessLabel = speedOptForm->labelForField(m_speedOptTargetThicknessSpinBox);
+        speedOptForm->addRow(QStringLiteral("Min speed"), m_speedOptMinSpeedSpinBox);
+        speedOptForm->addRow(QStringLiteral("Max speed"), m_speedOptMaxSpeedSpinBox);
+        speedOptForm->addRow(QStringLiteral("Nominal track spacing"), m_speedOptSpacingSpinBox);
+        speedOptForm->addRow(QStringLiteral("Quadrature step"), m_speedOptSampleStepSpinBox);
+        speedOptForm->addRow(QStringLiteral("Smoothness weight"), m_speedOptSmoothnessSpinBox);
+        speedOptLayout->addLayout(speedOptForm);
+
+        auto* speedOptButtons = new QGridLayout();
+        speedOptButtons->setSpacing(4);
+        m_runSpeedOptimizationButton = new QPushButton(
+            QIcon(QStringLiteral(":/RobotQtViewer/icons/ribbon/trajectory_optimization.png")),
+            QStringLiteral("Optimize Trajectory Speeds"),
+            m_speedOptimizationGroup);
+        m_predictAfterOptimization = new QCheckBox(
+            QStringLiteral("Run thickness prediction after optimization"),
+            m_speedOptimizationGroup);
+        m_restoreOriginalSpeedsButton = new QPushButton(
+            QStringLiteral("Restore Original Speeds"),
+            m_speedOptimizationGroup);
+        m_exportSpeedOptimizationButton = new QPushButton(
+            QStringLiteral("Export Speed Result..."),
+            m_speedOptimizationGroup);
+        for(QPushButton* btn : { m_runSpeedOptimizationButton,
+            m_restoreOriginalSpeedsButton, m_exportSpeedOptimizationButton }) {
+            btn->setMinimumWidth(0);
+            btn->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        }
+        speedOptButtons->addWidget(m_runSpeedOptimizationButton, 0, 0, 1, 2);
+        speedOptButtons->addWidget(m_predictAfterOptimization, 1, 0, 1, 2);
+        speedOptButtons->addWidget(m_restoreOriginalSpeedsButton, 2, 0);
+        speedOptButtons->addWidget(m_exportSpeedOptimizationButton, 2, 1);
+        speedOptLayout->addLayout(speedOptButtons);
+
+        auto* showOutput = new QPushButton(QStringLiteral("Show Output"), m_speedOptimizationGroup);
+        speedOptLayout->addWidget(showOutput);
+        connect(showOutput, &QPushButton::clicked, this, [this] {
+            emit speedOptimizationOutputRequested(
+                coatingAnalysisTranslate(m_languageCode, m_speedOptimizationOutput));
+        });
+        m_speedOptimizationGroup->setMinimumSize(0, 0);
+        m_speedOptimizationGroup->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        rootLayout->addWidget(m_speedOptimizationGroup);
+
+        connect(m_speedOptScopeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int) { updateSpeedOptimizationUi(); });
+        connect(m_speedOptTargetModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int) { updateSpeedOptimizationUi(); });
+        connect(m_runSpeedOptimizationButton, &QPushButton::clicked,
+            this, [this]() { emit speedOptimizationRequested(m_predictAfterOptimization->isChecked()); });
+        connect(m_restoreOriginalSpeedsButton, &QPushButton::clicked,
+            this, &CoatingAnalysisPanel::restoreOriginalSpeedsRequested);
+        connect(m_exportSpeedOptimizationButton, &QPushButton::clicked,
+            this, &CoatingAnalysisPanel::exportSpeedOptimizationRequested);
 
         auto* modeGroup = new QGroupBox(QStringLiteral("Prediction Input"), this);
         auto* modeLayout = new QVBoxLayout(modeGroup);
@@ -878,6 +1090,35 @@ namespace robot_qt_viewer
         runLayout->addWidget(m_progressBar);
         runLayout->addWidget(m_statusLabel);
         rootLayout->addWidget(runGroup);
+        const spraythickness::SprayFootprintRemeshOptions footprintDefaults;
+        auto* footprintGroup = new QGroupBox(QStringLiteral("Spray Footprint Mesh"), this);
+        auto* footprintLayout = new QFormLayout(footprintGroup);
+        m_footprintCount = new QSpinBox(footprintGroup);
+        m_footprintCount->setRange(1, 500);
+        m_footprintCount->setValue(footprintDefaults.minTrianglesPerFootprint);
+        m_footprintHeight = new QDoubleSpinBox(footprintGroup);
+        m_footprintHeight->setDecimals(3);
+        m_footprintHeight->setRange(0.001, 100000.0);
+        m_footprintHeight->setValue(footprintDefaults.sprayHeightMeters * 1000.0);
+        footprintLayout->addRow(QStringLiteral("Minimum Triangles per Footprint"), m_footprintCount);
+        footprintLayout->addRow(QStringLiteral("Spray Height (mm)"), m_footprintHeight);
+        auto* actions = new QHBoxLayout;
+        m_footprintStart = new QPushButton(QStringLiteral("Refine Mesh by Footprint"), footprintGroup);
+        m_footprintCancel = new QPushButton(QStringLiteral("Cancel Mesh Refinement"), footprintGroup);
+        actions->addWidget(m_footprintStart);
+        actions->addWidget(m_footprintCancel);
+        footprintLayout->addRow(actions);
+        m_footprintStatus = new QLabel(footprintGroup);
+        m_footprintSummary = new QLabel(footprintGroup);
+        m_footprintStatus->setWordWrap(true);
+        m_footprintSummary->setWordWrap(true);
+        footprintLayout->addRow(m_footprintStatus);
+        footprintLayout->addRow(m_footprintSummary);
+        m_depositionGeometrySections.push_back(footprintGroup);
+        connect(m_footprintStart, &QPushButton::clicked, this, &CoatingAnalysisPanel::footprintRemeshRequested);
+        connect(m_footprintCancel, &QPushButton::clicked, this, &CoatingAnalysisPanel::footprintRemeshCancelRequested);
+        rootLayout->insertWidget(rootLayout->indexOf(m_speedOptimizationGroup), footprintGroup);
+
         m_predictionSections.push_back(runGroup);
         rootLayout->addStretch(1);
 
@@ -923,6 +1164,10 @@ namespace robot_qt_viewer
             section->setMinimumSize(0, 0);
             section->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         }
+        for(QWidget* section : m_depositionGeometrySections) {
+            section->setMinimumSize(0, 0);
+            section->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        }
         for(QWidget* section : m_sharedSections) {
             section->setMinimumSize(0, 0);
             section->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
@@ -937,6 +1182,7 @@ namespace robot_qt_viewer
         setLanguageCode(QStringLiteral("en"));
         updateReproductionInputUi();
         updateTrajectorySamplingUi();
+        updateSpeedOptimizationUi();
     }
 
     void CoatingAnalysisPanel::setLanguageCode(const QString& languageCode)
@@ -991,17 +1237,30 @@ namespace robot_qt_viewer
         const CoatingAnalysisMode nextMode = index == 1
             ? CoatingAnalysisMode::Simulation
             : (index == 2 ? CoatingAnalysisMode::Reproduction
-                          : CoatingAnalysisMode::Prediction);
+                : (index == 3 ? CoatingAnalysisMode::SpeedOptimization
+                              : CoatingAnalysisMode::Prediction));
         const CoatingAnalysisMode previousMode = m_mode;
         m_mode = nextMode;
         const bool simulation = m_mode == CoatingAnalysisMode::Simulation;
         const bool reproduction = m_mode == CoatingAnalysisMode::Reproduction;
+        const bool speedOpt = m_mode == CoatingAnalysisMode::SpeedOptimization;
+        const bool usesDepositionGeometry =
+            m_mode == CoatingAnalysisMode::Prediction || speedOpt;
         m_simulationGroup->setVisible(simulation);
         m_reproductionGroup->setVisible(reproduction);
+        if(m_speedOptimizationGroup != nullptr) {
+            m_speedOptimizationGroup->setVisible(speedOpt);
+        }
         updateReproductionInputUi();
+        updateSpeedOptimizationUi();
         for(QWidget* section : m_sharedSections) {
             if(section != nullptr) {
                 section->setVisible(!simulation);
+            }
+        }
+        for(QWidget* section : m_depositionGeometrySections) {
+            if(section != nullptr) {
+                section->setVisible(usesDepositionGeometry);
             }
         }
         for(QWidget* section : m_predictionSections) {
@@ -1016,29 +1275,54 @@ namespace robot_qt_viewer
             emit exitSimulationRequested();
         } else if(previousMode == CoatingAnalysisMode::Reproduction) {
             emit exitReproductionRequested();
+        } else if(previousMode == CoatingAnalysisMode::SpeedOptimization) {
+            emit exitSpeedOptimizationRequested();
         }
         if(nextMode == CoatingAnalysisMode::Simulation) {
             emit enterSimulationRequested();
         } else if(nextMode == CoatingAnalysisMode::Reproduction) {
             emit enterReproductionRequested();
+        } else if(nextMode == CoatingAnalysisMode::SpeedOptimization) {
+            emit enterSpeedOptimizationRequested();
         }
     }
 
     void CoatingAnalysisPanel::applyViewModel(const CoatingAnalysisViewModel& viewModel)
     {
+        const bool canRefine = viewModel.hasModel && !viewModel.predictionRunning;
+        m_footprintCount->setEnabled(canRefine);
+        m_footprintHeight->setEnabled(canRefine);
+        m_footprintStart->setEnabled(canRefine);
+        m_footprintCancel->setEnabled(viewModel.footprintRemeshRunning);
+        m_footprintStatus->setText(coatingAnalysisTranslate(m_languageCode, viewModel.footprintRemeshStatus));
+        m_footprintStatus->setVisible(!viewModel.footprintRemeshStatus.isEmpty());
+        m_footprintSummary->setText(viewModel.footprintRemeshSummary);
+        m_footprintSummary->setVisible(!viewModel.footprintRemeshSummary.isEmpty());
         m_mode = viewModel.mode;
         const bool simulationActive = m_mode == CoatingAnalysisMode::Simulation;
         const bool reproductionActive = m_mode == CoatingAnalysisMode::Reproduction;
+        const bool speedOptActive = m_mode == CoatingAnalysisMode::SpeedOptimization;
+        const bool usesDepositionGeometry =
+            m_mode == CoatingAnalysisMode::Prediction || speedOptActive;
         if(m_modeTabBar != nullptr) {
             const QSignalBlocker tabBlocker(m_modeTabBar);
             m_modeTabBar->setCurrentIndex(static_cast<int>(m_mode));
             m_modeTabBar->setEnabled(!viewModel.predictionRunning);
             m_simulationGroup->setVisible(simulationActive);
             m_reproductionGroup->setVisible(reproductionActive);
+            if(m_speedOptimizationGroup != nullptr) {
+                m_speedOptimizationGroup->setVisible(speedOptActive);
+            }
             updateReproductionInputUi();
+            updateSpeedOptimizationUi();
             for(QWidget* section : m_sharedSections) {
                 if(section != nullptr) {
                     section->setVisible(!simulationActive);
+                }
+            }
+            for(QWidget* section : m_depositionGeometrySections) {
+                if(section != nullptr) {
+                    section->setVisible(usesDepositionGeometry);
                 }
             }
             for(QWidget* section : m_predictionSections) {
@@ -1142,6 +1426,32 @@ namespace robot_qt_viewer
         m_openTrajectoryButton->setEnabled(standardControlsEnabled);
         m_selectModelButton->setEnabled(standardControlsEnabled);
         m_selectTrajectoryButton->setEnabled(standardControlsEnabled);
+        {
+            const QSignalBlocker blocker(m_projectTrajectoryCombo);
+            const auto& choices = viewModel.projectTrajectories;
+            bool choicesChanged = m_projectTrajectoryCombo->count() != choices.size();
+            for(int i = 0; !choicesChanged && i < choices.size(); ++i) {
+                choicesChanged = m_projectTrajectoryCombo->itemData(i).toString() != choices[i].first ||
+                    m_projectTrajectoryCombo->itemText(i) != choices[i].second;
+            }
+            if(choicesChanged) {
+                m_projectTrajectoryCombo->clear();
+                for(const auto& choice : choices)
+                    m_projectTrajectoryCombo->addItem(choice.second, choice.first);
+            }
+            const auto hint = coatingAnalysisTranslate(m_languageCode, QStringLiteral("Select a project trajectory"));
+            m_projectTrajectoryCombo->setPlaceholderText(viewModel.hasTrajectory ? viewModel.trajectoryName : hint);
+            m_projectTrajectoryCombo->setToolTip(viewModel.hasTrajectory ? viewModel.trajectoryName : hint);
+            m_projectTrajectoryCombo->setCurrentIndex(m_projectTrajectoryCombo->findData(viewModel.projectTrajectoryId));
+            m_projectTrajectoryCombo->setVisible(usesDepositionGeometry);
+            m_projectTrajectoryCombo->setEnabled(standardControlsEnabled && !choices.isEmpty());
+        }
+        const QSignalBlocker workpieceViewSignals(m_workpieceViewButton);
+        m_workpieceViewButton->setVisible(usesDepositionGeometry);
+        m_workpieceViewButton->setEnabled(viewModel.hasModel);
+        m_workpieceViewButton->setChecked(viewModel.workpieceView);
+        m_workpieceViewButton->setText(coatingAnalysisTranslate(m_languageCode, viewModel.workpieceView
+            ? QStringLiteral("Return to Scene View") : QStringLiteral("Switch View")));
         const bool fixedReproductionTrajectory = reproductionActive
             && reproductionForcesOriginalTrajectoryPoints();
         // Sampling is also used by simulation.  It must stay editable until a
@@ -1151,11 +1461,10 @@ namespace robot_qt_viewer
             && !fixedReproductionTrajectory;
         m_trajectorySamplingCombo->setEnabled(
             samplingControlsEnabled);
-        m_timeStepSpinBox->setEnabled(
-            samplingControlsEnabled
-            && trajectorySamplingMode()
-                == spraythickness::TrajectorySamplingMode::ResampleByTimeStep);
         updateTrajectorySamplingUi();
+        const bool offsetControlsEnabled = standardControlsEnabled && !reproductionActive;
+        m_sprayPointOffsetSpinBox->setEnabled(offsetControlsEnabled);
+        m_tcpOffsetDirectionCombo->setEnabled(offsetControlsEnabled);
         m_algorithmCombo->setEnabled(standardControlsEnabled);
         m_sprayDirectionCombo->setEnabled(standardControlsEnabled);
         m_powderFeedDirectionCombo->setEnabled(standardControlsEnabled);
@@ -1252,6 +1561,41 @@ namespace robot_qt_viewer
             viewModel.canCheckReference && !viewModel.predictionRunning);
         m_referenceStatusLabel->setText(
             coatingAnalysisTranslate(m_languageCode, viewModel.referenceStatus));
+        if(m_speedOptimizationGroup != nullptr) {
+            const bool speedLocked = viewModel.predictionRunning;
+            const int maxPassIdx = std::max(0, viewModel.detectedSprayPassCount - 1);
+            {
+                const QSignalBlocker passBlocker(m_speedOptPassIndexSpinBox);
+                m_speedOptPassIndexSpinBox->setRange(0, maxPassIdx);
+            }
+            m_speedOptScopeCombo->setEnabled(!speedLocked);
+            m_speedOptPassIndexSpinBox->setEnabled(
+                !speedLocked && m_speedOptScopeCombo->currentData().toInt() >= 0
+                && viewModel.detectedSprayPassCount > 0);
+            m_speedOptTargetModeCombo->setEnabled(!speedLocked);
+            m_speedOptReferenceSpeedSpinBox->setEnabled(!speedLocked);
+            m_speedOptTargetThicknessSpinBox->setEnabled(!speedLocked);
+            m_speedOptMinSpeedSpinBox->setEnabled(!speedLocked);
+            m_speedOptMaxSpeedSpinBox->setEnabled(!speedLocked);
+            m_speedOptSpacingSpinBox->setEnabled(!speedLocked);
+            m_speedOptSampleStepSpinBox->setEnabled(!speedLocked);
+            m_speedOptSmoothnessSpinBox->setEnabled(!speedLocked);
+            m_runSpeedOptimizationButton->setEnabled(
+                viewModel.canRunSpeedOptimization && !speedLocked);
+            m_predictAfterOptimization->setEnabled(
+                viewModel.canRunSpeedOptimization && !speedLocked);
+            m_restoreOriginalSpeedsButton->setEnabled(
+                viewModel.canRestoreOriginalSpeeds && !speedLocked);
+            m_exportSpeedOptimizationButton->setEnabled(
+                viewModel.canExportSpeedOptimization && !speedLocked);
+            if(viewModel.speedOptimizationDetails != m_speedOptimizationOutput) {
+                m_speedOptimizationOutput = viewModel.speedOptimizationDetails;
+                if(speedOptActive && !m_speedOptimizationOutput.isEmpty()) {
+                    emit speedOptimizationOutputRequested(
+                        coatingAnalysisTranslate(m_languageCode, m_speedOptimizationOutput));
+                }
+            }
+        }
     }
 
     spraythickness::ThicknessModelKind CoatingAnalysisPanel::thicknessModel() const
@@ -1269,6 +1613,22 @@ namespace robot_qt_viewer
     double CoatingAnalysisPanel::timeStepSeconds() const
     {
         return m_timeStepSpinBox->value();
+    }
+
+    void CoatingAnalysisPanel::configureTrajectorySampling(
+        spraythickness::ThicknessPredictionOptions& options) const
+    {
+        options.trajectorySamplingMode = trajectorySamplingMode();
+        options.kinematicMode = static_cast<spraytrajectory::TrajectoryKinematicMode>(
+            m_kinematicModeCombo->currentData().toInt());
+        options.timeStep = options.kinematicMode == spraytrajectory::TrajectoryKinematicMode::CNTv1
+            ? spraytrajectory::FanucKinematicProfile::sampleSeconds : timeStepSeconds();
+        options.fanucProfile.accPercent = m_fanucAccSpinBox->value();
+        options.fanucProfile.overrideRatio = m_fanucOverrideSpinBox->value() / 100.0;
+        options.cntV2.itp_ms = m_cntItpMs->value();
+        options.cntV2.filter_n1 = static_cast<std::size_t>(m_cntFilterN1->value());
+        options.cntV2.filter_n2 = static_cast<std::size_t>(m_cntFilterN2->value());
+        options.cntV2.output_dt_ms = options.timeStep * 1000.0;
     }
 
     bool CoatingAnalysisPanel::bvhOcclusionEnabled() const
@@ -1303,6 +1663,16 @@ namespace robot_qt_viewer
     {
         return periodicLocalPredictionEnabled() || axisymmetricProfilePredictionEnabled()
             || adaptiveMeshPredictionEnabled() || localCandidateVertexPredictionEnabled();
+    }
+
+    int CoatingAnalysisPanel::footprintTriangleCount() const
+    {
+        return m_footprintCount->value();
+    }
+
+    double CoatingAnalysisPanel::footprintHeightMeters() const
+    {
+        return m_footprintHeight->value() * 0.001;
     }
 
     PredictionInputMode CoatingAnalysisPanel::predictionInputMode() const
@@ -1409,9 +1779,24 @@ namespace robot_qt_viewer
         m_powderFeedDirectionCombo->setCurrentIndex(m_powderFeedDirectionCombo->findData(feedAxis));
         ensurePowderFeedDirectionValid();
     }
+
+    void CoatingAnalysisPanel::setCollisionSprayDirection(int zSign)
+    {
+        setSourceAxes(zSign < 0 ? NegativeZ : PositiveZ, m_powderFeedDirectionCombo->currentData().toInt());
+    }
     Eigen::Vector3d CoatingAnalysisPanel::sprayDirectionLocal() const
     {
         return localAxisVector(m_sprayDirectionCombo->currentData().toInt());
+    }
+
+    double CoatingAnalysisPanel::sprayPointOffsetMeters() const
+    {
+        return m_sprayPointOffsetSpinBox->value() * 0.001;
+    }
+
+    Eigen::Vector3d CoatingAnalysisPanel::tcpOffsetDirectionLocal() const
+    {
+        return localAxisVector(m_tcpOffsetDirectionCombo->currentData().toInt());
     }
 
     Eigen::Vector3d CoatingAnalysisPanel::powderFeedDirectionLocal() const
@@ -1518,12 +1903,18 @@ namespace robot_qt_viewer
             m_openTrajectoryButton->setVisible(!publishedMethod
                 || m_mode != CoatingAnalysisMode::Reproduction);
         }
-        if(profile.forceOriginalTrajectoryPoints
-            && m_trajectorySamplingCombo != nullptr) {
+        if(m_trajectorySamplingCombo != nullptr) {
             const QSignalBlocker blocker(m_trajectorySamplingCombo);
-            m_trajectorySamplingCombo->setCurrentIndex(
-                m_trajectorySamplingCombo->findData(static_cast<int>(
-                    spraythickness::TrajectorySamplingMode::OriginalPoints)));
+            if(m_mode == CoatingAnalysisMode::Reproduction && profile.forceOriginalTrajectoryPoints) {
+                if(!m_samplingIndexBeforeFixedReproduction) {
+                    m_samplingIndexBeforeFixedReproduction = m_trajectorySamplingCombo->currentIndex();
+                }
+                m_trajectorySamplingCombo->setCurrentIndex(m_trajectorySamplingCombo->findData(
+                    static_cast<int>(spraythickness::TrajectorySamplingMode::OriginalPoints)));
+            } else if(m_samplingIndexBeforeFixedReproduction) {
+                m_trajectorySamplingCombo->setCurrentIndex(*m_samplingIndexBeforeFixedReproduction);
+                m_samplingIndexBeforeFixedReproduction.reset();
+            }
         }
         updateTrajectorySamplingUi();
     }
@@ -1533,22 +1924,25 @@ namespace robot_qt_viewer
         if(m_trajectorySamplingCombo == nullptr) {
             return;
         }
-        const bool visible = trajectorySamplingMode()
+        const bool resampling = trajectorySamplingMode()
             == spraythickness::TrajectorySamplingMode::ResampleByTimeStep;
-        if(m_timeStepLabel != nullptr) {
-            m_timeStepLabel->setVisible(visible);
-        }
-        if(m_timeStepSpinBox != nullptr) {
-            m_timeStepSpinBox->setVisible(visible);
-            // This method also runs immediately after the combobox changes.
-            // Without this update, a box disabled for "Original Points" stays
-            // disabled after selecting time-step resampling until another
-            // unrelated view-model refresh occurs.
-            m_timeStepSpinBox->setEnabled(
-                visible && m_trajectorySamplingCombo->isEnabled()
-                && !(m_mode == CoatingAnalysisMode::Reproduction
-                    && reproductionForcesOriginalTrajectoryPoints()));
-        }
+        const bool usesKinematics = m_mode != CoatingAnalysisMode::Reproduction
+            || reproductionAlgorithm() == spraythickness::ReproductionAlgorithmKind::CurrentMethod;
+        const bool fanuc = usesKinematics && m_kinematicModeCombo->currentData().toInt()
+            == static_cast<int>(spraytrajectory::TrajectoryKinematicMode::CNTv1);
+        const bool cntV2 = usesKinematics && m_kinematicModeCombo->currentData().toInt()
+            == static_cast<int>(spraytrajectory::TrajectoryKinematicMode::CNTv2);
+        const bool editable = resampling && m_trajectorySamplingCombo->isEnabled();
+        m_kinematicModeCombo->setEnabled(editable && usesKinematics);
+        m_fanucAccSpinBox->setEnabled(editable && fanuc);
+        m_fanucOverrideSpinBox->setEnabled(editable && fanuc);
+        m_cntItpMs->setEnabled(editable && cntV2);
+        m_cntFilterN1->setEnabled(editable && cntV2);
+        m_cntFilterN2->setEnabled(editable && cntV2);
+        m_timeStepLabel->setVisible(resampling);
+        m_fanucTimeStepLabel->setVisible(resampling && fanuc);
+        m_timeStepSpinBox->setVisible(resampling && !fanuc);
+        m_timeStepSpinBox->setEnabled(editable && !fanuc);
     }
 
     QString CoatingAnalysisPanel::reproductionConfigurationPath() const
@@ -1603,6 +1997,58 @@ namespace robot_qt_viewer
         if(m_curveWidget != nullptr) {
             m_curveWidget->showPaperGaussian();
         }
+    }
+
+    void CoatingAnalysisPanel::updateSpeedOptimizationUi()
+    {
+        if(m_speedOptScopeCombo == nullptr || m_speedOptTargetModeCombo == nullptr) {
+            return;
+        }
+        const bool singlePass = m_speedOptScopeCombo->currentData().toInt() >= 0;
+        if(m_speedOptPassIndexLabel != nullptr) {
+            m_speedOptPassIndexLabel->setVisible(singlePass);
+        }
+        if(m_speedOptPassIndexSpinBox != nullptr) {
+            m_speedOptPassIndexSpinBox->setVisible(singlePass);
+        }
+        const bool explicitTarget = static_cast<sprayoptimization::PassTargetThicknessMode>(
+            m_speedOptTargetModeCombo->currentData().toInt())
+            == sprayoptimization::PassTargetThicknessMode::ExplicitThickness;
+        if(m_speedOptTargetThicknessLabel != nullptr) {
+            m_speedOptTargetThicknessLabel->setVisible(explicitTarget);
+        }
+        if(m_speedOptTargetThicknessSpinBox != nullptr) {
+            m_speedOptTargetThicknessSpinBox->setVisible(explicitTarget);
+        }
+    }
+
+    sprayoptimization::PassSpeedOptimizationOptions
+    CoatingAnalysisPanel::speedOptimizationOptions() const
+    {
+        sprayoptimization::PassSpeedOptimizationOptions opt;
+        opt.targetMode = static_cast<sprayoptimization::PassTargetThicknessMode>(
+            m_speedOptTargetModeCombo->currentData().toInt());
+        opt.referenceSpeedMetersPerSecond = m_speedOptReferenceSpeedSpinBox->value() * 1.0e-3;
+        opt.explicitTargetThicknessMeters = m_speedOptTargetThicknessSpinBox->value() * 1.0e-6;
+        opt.minSpeedMetersPerSecond = m_speedOptMinSpeedSpinBox->value() * 1.0e-3;
+        opt.maxSpeedMetersPerSecond = std::max(
+            opt.minSpeedMetersPerSecond + 1.0e-3,
+            m_speedOptMaxSpeedSpinBox->value() * 1.0e-3);
+        opt.nominalTrackSpacingMeters = m_speedOptSpacingSpinBox->value() * 1.0e-3;
+        opt.arcSampleStepMeters = m_speedOptSampleStepSpinBox->value() * 1.0e-3;
+        opt.firstOrderSmoothness = m_speedOptSmoothnessSpinBox->value();
+        opt.secondOrderSmoothness = m_speedOptSmoothnessSpinBox->value() * 2.0;
+        opt.sprayDirectionLocal = sprayDirectionLocal();
+        opt.tcpOffsetDirectionLocal = tcpOffsetDirectionLocal();
+        opt.sprayPointOffsetMeters = sprayPointOffsetMeters();
+        opt.powderFeedDirectionLocal = powderFeedDirectionLocal();
+        opt.enableBvhOcclusion = bvhOcclusionEnabled();
+        opt.enableHistoryCorrection = historyCorrectionEnabled();
+        opt.autoFlipBackFacingNormals = autoFlipBackFacingNormalsEnabled();
+        opt.selectedPassIndex = m_speedOptScopeCombo->currentData().toInt() >= 0
+            ? m_speedOptPassIndexSpinBox->value()
+            : -1;
+        return opt;
     }
 
     void CoatingAnalysisPanel::emitLocalDebugVisibilityChanged()

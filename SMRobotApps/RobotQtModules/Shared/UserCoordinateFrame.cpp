@@ -1,4 +1,5 @@
 #include "UserCoordinateFrame.h"
+#include "RobotQtViewerViewportPorts.h"
 #include "SceneEntitySemantics.h"
 #include "PlanningDataSource.h"
 #include "RobotQtViewerDocumentContext.h"
@@ -23,7 +24,10 @@ bool coordinateFrameDeleted(const simulation_project::ProjectDocument& doc,const
     return id!="world" && frameState(doc,id).value("deleted").toBool(false);
 }
 bool coordinateFrameVisible(const simulation_project::ProjectDocument& doc,const std::string& id) {
-    return !coordinateFrameDeleted(doc,id) && frameState(doc,id).value("visible").toBool(true);
+    return coordinateFrameVisible(doc,id,id != "world" && id != "user");
+}
+bool coordinateFrameVisible(const simulation_project::ProjectDocument& doc,const std::string& id,bool defaultVisible) {
+    return !coordinateFrameDeleted(doc,id) && frameState(doc,id).value("visible").toBool(defaultVisible);
 }
 void setCoordinateFrameState(simulation_project::ProjectDocument& doc,const std::string& id,bool visible,bool deleted) {
     simulation_project::ProjectExtensionDesc ext;
@@ -171,4 +175,29 @@ void changeUserCoordinateFrame(simulation_project::ProjectDocument& doc,const si
     if(it==candidate.extensions.end()) candidate.extensions.push_back(ext); else *it=ext;
     doc=std::move(candidate);
 }
+void synchronizeUserCoordinateFrame(simulation_project::ProjectDocument& doc,
+    const IRobotQtViewerMotionPlanningViewportPort* viewport) {
+    if(!viewport) return;
+    const auto state=viewport->userCoordinateFrameState();
+    if(state.isEmpty()) return;
+    simulation_project::ProjectExtensionDesc ext;ext.key="rws.user_frame";ext.version=1;
+    ext.serializedPayload=QJsonDocument(state).toJson(QJsonDocument::Compact).toStdString();
+    auto it=std::find_if(doc.extensions.begin(),doc.extensions.end(),[](const auto& e){return e.key=="rws.user_frame";});
+    if(it==doc.extensions.end())doc.extensions.push_back(ext);else *it=ext;
+}
+
+simulation_project::TransformDesc sceneObjectEditTransform(const simulation_project::ProjectDocument& doc,
+    const simulation_project::SceneObjectDesc& object)
+{
+    if(!belongsToUserFrame(doc,object)) return object.transform;
+    return coordinatePose(coordinateTransform(userCoordinateFrame(doc)).inverse()*coordinateTransform(object.transform));
+}
+
+simulation_project::TransformDesc sceneObjectWorldTransform(const simulation_project::ProjectDocument& doc,
+    const simulation_project::SceneObjectDesc& object, const simulation_project::TransformDesc& edited)
+{
+    if(!belongsToUserFrame(doc,object)) return edited;
+    return coordinatePose(coordinateTransform(userCoordinateFrame(doc))*coordinateTransform(edited));
+}
+
 }

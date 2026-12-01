@@ -9,6 +9,8 @@ namespace robot_qt_viewer
     class PaintingAnalysisDialogService
     {
     public:
+        static QString selectSpeedResultFile(QWidget* parent, const QString& sourcePath,
+            const QString& languageCode, QString& format);
         static QString selectModelFile(
             QWidget* parent,
             const QString& title = QStringLiteral("Open Coating Analysis Model"),

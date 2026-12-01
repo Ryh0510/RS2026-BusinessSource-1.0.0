@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.20)
+add_executable(RoboguideCapturePreviewTest main.cpp)
+target_include_directories(RoboguideCapturePreviewTest PRIVATE ../..)
+target_link_libraries(RoboguideCapturePreviewTest PRIVATE Qt5::Widgets)
+copy_runtime_dlls(RoboguideCapturePreviewTest)
+add_test(NAME RoboguideCapturePreviewTest COMMAND RoboguideCapturePreviewTest)
+
+if(MSVC)
+    target_compile_options(RoboguideCapturePreviewTest PRIVATE /utf-8)
+endif()

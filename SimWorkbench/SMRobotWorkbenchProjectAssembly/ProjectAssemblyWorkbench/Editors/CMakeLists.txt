@@ -18,6 +18,7 @@ target_include_directories(${TARGET_NAME}
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         $<INSTALL_INTERFACE:${PACKAGE_NAME}/include/${TARGET_NAME}>
+    PRIVATE ${PROJECT_SOURCE_DIR}/SMRobotApps/RobotQtModules/Shared
 )
 
 target_link_libraries(${TARGET_NAME}
@@ -70,4 +71,8 @@ if(ExportPacakge${PACKAGE_NAME})
         PACKAGE_NAME ${PACKAGE_NAME}
         PACKAGE_INTERFACE_HEADERS ${${TARGET_NAME}_INSTALL_HEADER_STAGING_DIR}
     )
+endif()
+
+if(MSVC)
+    target_compile_options(${TARGET_NAME} PRIVATE /utf-8)
 endif()

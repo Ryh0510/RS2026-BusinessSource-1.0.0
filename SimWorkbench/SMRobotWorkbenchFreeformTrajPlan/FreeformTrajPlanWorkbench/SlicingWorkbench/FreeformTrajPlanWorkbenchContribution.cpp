@@ -9,23 +9,51 @@
 
 namespace robot_qt_viewer
 {
-    namespace
-    {
-        class FreeformPanelScrollArea final : public QScrollArea
-        {
+    namespace {
+        class FreeformPanelScrollArea final : public QScrollArea {
         public:
             using QScrollArea::QScrollArea;
-            QSize sizeHint() const override
-            {
+            QSize sizeHint() const override {
                 if(!widget()) return QScrollArea::sizeHint();
-                QSize size = widget()->sizeHint();
-                size.setWidth(widget()->minimumSizeHint().width() +
-                    verticalScrollBar()->sizeHint().width() + 2 * frameWidth());
-                return size;
+                return QSize(widget()->minimumSizeHint().width() +
+                    verticalScrollBar()->sizeHint().width() + 2 * frameWidth(),
+                    widget()->sizeHint().height());
             }
         };
+        class FreeformWorkbenchLifecycle final : public IRobotQtViewerWorkbenchLifecycle {
+        public:
+            explicit FreeformWorkbenchLifecycle(smrobot::workbench::freeform::FreeformTrajPlanWorkbenchController& controller)
+                : m_controller(controller) {}
+            RobotQtViewerWorkbenchTransitionResult prepareDeactivate(const RobotQtViewerWorkbenchTransitionContext&) override {
+                return workbenchTransitionSucceeded();
+            }
+            RobotQtViewerWorkbenchTransitionResult deactivate(const RobotQtViewerWorkbenchTransitionContext& context) override {
+                QString error;
+                const bool restore = context.cause != RobotQtViewerWorkbenchTransitionCause::ProjectReplacing &&
+                    context.cause != RobotQtViewerWorkbenchTransitionCause::ApplicationShutdown;
+                auto handoff = FreeformTrajectoryHandoff::Retain;
+                if((context.targetWorkbenchId == robotQtViewerWorkbenchId(RobotQtViewerWorkbenchKind::Motion) ||
+                    context.targetWorkbenchId == QStringLiteral("smrobot.mode.native-program-run"))) {
+                    handoff = FreeformTrajectoryHandoff::RobotRun;
+                } else if(context.targetWorkbenchId == robotQtViewerWorkbenchId(RobotQtViewerWorkbenchKind::CoatingAnalysis) ||
+                    (context.targetWorkbenchId == QStringLiteral("smrobot.mode.trajectory-optimization") ||
+                    context.targetWorkbenchId == QStringLiteral("smrobot.mode.pass-speed-optimization"))) {
+                    handoff = FreeformTrajectoryHandoff::CoatingAnalysis;
+                }
+                return m_controller.deactivateWorkbench(restore, error, handoff)
+                    ? workbenchTransitionSucceeded() : workbenchTransitionFailed(error);
+            }
+            RobotQtViewerWorkbenchTransitionResult activate(const RobotQtViewerWorkbenchActivationContext&) override {
+                QString error;
+                return m_controller.activateWorkbench(error) ? workbenchTransitionSucceeded() : workbenchTransitionFailed(error);
+            }
+            void releaseProject(const RobotQtViewerWorkbenchProjectReleaseContext&) noexcept override { cleanup(); }
+            void shutdown(const RobotQtViewerWorkbenchShutdownContext&) noexcept override { cleanup(); }
+        private:
+            void cleanup() noexcept { try { QString error; m_controller.deactivateWorkbench(false, error); } catch(...) {} }
+            smrobot::workbench::freeform::FreeformTrajPlanWorkbenchController& m_controller;
+        };
     }
-
     bool registerFreeformTrajPlanWorkbenchContribution(RobotQtViewerWorkbenchPackageRegistry& catalog)
     {
         const QString packageId = QStringLiteral("smrobot.workbench.freeform-trajectory-planning");
@@ -72,7 +100,6 @@ namespace robot_qt_viewer
 
                 auto* parameterPanel = new smrobot::workbench::freeform::FreeformTrajPlanParameterPanel();
                 parameterScrollArea->setWidget(parameterPanel);
-                workflowPanel->arrangeWith(*parameterPanel);
 
                 auto* controller = new smrobot::workbench::freeform::FreeformTrajPlanWorkbenchController(
                     *workflowPanel,
@@ -109,7 +136,7 @@ namespace robot_qt_viewer
                     std::make_unique<RobotQtViewerBasicWorkbenchRuntimeContribution>(
                         workbenchId,
                         [parameterScrollArea]() { return parameterScrollArea; },
-                        std::make_unique<RobotQtViewerNoOpWorkbenchLifecycle>(),
+                        std::make_unique<FreeformWorkbenchLifecycle>(*controller),
                         RobotQtViewerWorkbenchLifecyclePolicy{
                             RobotQtViewerWorkbenchExecutionPolicy::NoOwnedExecution,
                             RobotQtViewerWorkbenchReactivationPolicy::PackageDefined

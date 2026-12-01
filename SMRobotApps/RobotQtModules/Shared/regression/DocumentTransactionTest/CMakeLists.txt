@@ -24,3 +24,9 @@ set_tests_properties(RobotQtModulesShared-DocumentTransactionTest PROPERTIES
     LABELS "SMRobotWorkbenchCommon;RobotQtViewer;Document;Transaction"
     WORKING_DIRECTORY $<TARGET_FILE_DIR:${TEST_TARGET_NAME}>
 )
+
+add_executable(RobotQtModulesShared-TrajectoryViewEventTest TrajectoryViewEventTest.cpp)
+target_link_libraries(RobotQtModulesShared-TrajectoryViewEventTest PRIVATE SMRobotWorkbenchCommon::RobotQtModulesShared)
+target_compile_features(RobotQtModulesShared-TrajectoryViewEventTest PRIVATE cxx_std_17)
+copy_runtime_dlls(RobotQtModulesShared-TrajectoryViewEventTest)
+add_test(NAME RobotQtModulesShared-TrajectoryViewEventTest COMMAND $<TARGET_FILE:RobotQtModulesShared-TrajectoryViewEventTest>)

@@ -292,7 +292,7 @@ namespace robot_qt_viewer
                         const std::string suffix = !frame.frameType.empty()
                             ? makeAsciiSlug(frame.frameType, "frame", 20)
                             : std::string("frame_") + std::to_string(index + 1);
-                        frame.id = duplicate.id + "." + suffix;
+                        frame.id = duplicate.id + "." + suffix + "_" + std::to_string(index + 1);
                     }
                     if(!service.addAttachmentAsset(duplicate, &error)) {
                         return false;

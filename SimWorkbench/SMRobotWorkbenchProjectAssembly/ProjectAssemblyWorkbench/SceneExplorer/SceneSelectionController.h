@@ -21,7 +21,8 @@ namespace robot_qt_viewer
         SelectObjectFrame,
         SelectMountedAttachment,
         SelectSceneObject,
-        SelectToolAsset
+        SelectToolAsset,
+        SelectToolTcp
     };
 
     struct SceneSelectionIntent

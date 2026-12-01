@@ -24,6 +24,7 @@ namespace robot_qt_viewer
         void showModelChanged(bool enabled);
         void showTrajectoryChanged(bool enabled);
         void showSprayPointsChanged(bool enabled);
+        void showTcpPointsChanged(bool enabled);
         void showThicknessChanged(bool enabled);
         void thicknessPickChanged(bool enabled);
 
@@ -31,6 +32,7 @@ namespace robot_qt_viewer
         QCheckBox* m_showModel = nullptr;
         QCheckBox* m_showTrajectory = nullptr;
         QCheckBox* m_showSprayPoints = nullptr;
+        QCheckBox* m_showTcpPoints = nullptr;
         QCheckBox* m_showThickness = nullptr;
         QCheckBox* m_thicknessPick = nullptr;
         QString m_languageCode{ QStringLiteral("en") };

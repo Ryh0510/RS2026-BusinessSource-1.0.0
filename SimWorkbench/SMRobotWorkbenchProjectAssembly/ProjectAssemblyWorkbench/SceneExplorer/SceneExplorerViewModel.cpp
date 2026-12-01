@@ -6,6 +6,7 @@ namespace robot_qt_viewer
 {
     SceneExplorerNodeKind sceneExplorerNodeKindFromType(const QString& type)
     {
+        if(type == QStringLiteral("toolTcp")) return SceneExplorerNodeKind::ToolTcp;
         if(type == QStringLiteral("userFrame")) return SceneExplorerNodeKind::UserFrame;
         if(type == QStringLiteral("coordinateFrame")) return SceneExplorerNodeKind::CoordinateFrame;
         if(type == QStringLiteral("trajectory")) return SceneExplorerNodeKind::Trajectory;
@@ -45,6 +46,7 @@ namespace robot_qt_viewer
     QString sceneExplorerNodeTypeName(SceneExplorerNodeKind kind)
     {
         switch(kind) {
+        case SceneExplorerNodeKind::ToolTcp: return QStringLiteral("toolTcp");
         case SceneExplorerNodeKind::Trajectory:
             return QStringLiteral("trajectory");
         case SceneExplorerNodeKind::Robot:
@@ -74,6 +76,15 @@ namespace robot_qt_viewer
             return kSceneExplorerNodeGroup;
         }
         return kSceneExplorerNodeGroup;
+    }
+
+    RobotQtViewerViewportInteractionMode sceneExplorerInteractionModeForWorkbench(
+        const RobotQtViewerWorkbenchDescriptor& descriptor,
+        RobotQtViewerViewportInteractionMode viewportMode)
+    {
+        // Robot picking in the viewport must not disable scene-tree editing in Run.
+        return descriptor.kind == RobotQtViewerWorkbenchKind::Motion
+            ? RobotQtViewerViewportInteractionMode::Browse : viewportMode;
     }
 
     bool sceneExplorerNodeSelectableForMode(

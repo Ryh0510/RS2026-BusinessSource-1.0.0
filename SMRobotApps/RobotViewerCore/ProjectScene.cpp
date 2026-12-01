@@ -1,3 +1,11 @@
+#include "../RobotQtModules/Shared/ToolTcpFrames.h"
+#include "WorkpieceRaycaster.h"
+#include <NativePlanning/ProjectMotionPlanning/VirtualBaffleEnvironment.h>
+#include <NativePlanning/MotionPlanningCore/ModelJointCoupling.h>
+#include <NativePlanning/ProjectMotionPlanning/UserFrameBinding.h>
+#include <QPainter>
+#include <QFontMetricsF>
+#include <QJsonArray>
 #include "ProjectScene.h"
 #include <ProjectMotionPlanning/VirtualBaffleEnvironment.h>
 #include <QJsonDocument>
@@ -97,6 +105,24 @@
 #include <vector>
 
 using namespace collision;
+namespace {
+Eigen::Matrix4f trajectoryProjection(const Eigen::Matrix4f& projection)
+{
+    // Keep the overlay visible when the orbit camera is zoomed into the trajectory.
+    // Rebuild only the near-plane terms, preserving the camera field of view and far plane.
+    const float m22 = projection(2, 2);
+    const float m23 = projection(2, 3);
+    const float farPlane = m23 / (m22 + 1.0f);
+    const float nearPlane = m23 / (m22 - 1.0f);
+    if (!std::isfinite(farPlane) || !std::isfinite(nearPlane) || farPlane <= 0.0f || nearPlane <= 0.0f)
+        return projection;
+    const float newNear = std::min(nearPlane, 0.00001f);
+    Eigen::Matrix4f result = projection;
+    result(2, 2) = -(farPlane + newNear) / (farPlane - newNear);
+    result(2, 3) = -(2.0f * farPlane * newNear) / (farPlane - newNear);
+    return result;
+}
+}
 
 namespace
 {
@@ -2722,6 +2748,10 @@ namespace
 
 namespace {
 constexpr const char* kSimulationPlateObjectId = "__coating_simulation_plate__";
+
+}
+
+namespace {
     struct CoatingTrajectoryRenderer
     {
         struct Vertex
@@ -2763,7 +2793,8 @@ constexpr const char* kSimulationPlateObjectId = "__coating_simulation_plate__";
             const std::vector<ProjectScene::CoatingTrajectoryPreviewPoint>& points,
             bool visible,
             bool showTrajectoryLines,
-            bool showSprayPointFrames)
+            bool showSprayPointFrames,
+            bool showTcpPoints)
         {
             vertices.clear();
             if(!visible || points.empty()) {
@@ -2774,9 +2805,8 @@ constexpr const char* kSimulationPlateObjectId = "__coating_simulation_plate__";
             const std::size_t trajectoryEdgeCount = showTrajectoryLines
                 ? points.size() - 1
                 : 0;
-            const std::size_t frameEdgeCount = showSprayPointFrames
-                ? points.size() * 3
-                : 0;
+            const std::size_t frameEdgeCount = points.size() *
+                ((showSprayPointFrames ? 3 : 0) + (showTcpPoints ? 5 : 0));
             vertices.reserve((trajectoryEdgeCount + frameEdgeCount) * 2);
             const auto appendLine = [this](
                 double ax, double ay, double az,
@@ -2795,12 +2825,18 @@ constexpr const char* kSimulationPlateObjectId = "__coating_simulation_plate__";
                     if(current.startsNewSegment) {
                         continue;
                     }
-                    if(previous.sprayEnabled) {
+                    if(current.captureSpeedRatio >= -1.f) {
+                        const auto ratio = current.captureSpeedRatio;
+                        const QColor color = ratio < 0 ? QColor(Qt::gray) : QColor::fromHsvF((1.0-ratio)*0.66,0.85,0.90);
+                        appendLine(previous.positionX, previous.positionY, previous.positionZ,
+                            current.positionX, current.positionY, current.positionZ,
+                            float(color.redF()), float(color.greenF()), float(color.blueF()), 1.f);
+                    } else if(previous.sprayEnabled) {
                         appendLine(
                             previous.positionX, previous.positionY, previous.positionZ,
                             current.positionX, current.positionY, current.positionZ,
                             1.0f, 0.85f, 0.10f, 1.0f);
-                    } else {
+                    } else if(!previous.hasTcpPoint) {
                         appendLine(
                             previous.positionX, previous.positionY, previous.positionZ,
                             current.positionX, current.positionY, current.positionZ,
@@ -2809,10 +2845,46 @@ constexpr const char* kSimulationPlateObjectId = "__coating_simulation_plate__";
                 }
             }
 
+            const auto appendMarker = [&appendLine](double x, double y, double z,
+                double radius, float r, float g, float b) {
+                appendLine(x - radius, y, z, x + radius, y, z, r, g, b, 1.0f);
+                appendLine(x, y - radius, z, x, y + radius, z, r, g, b, 1.0f);
+                appendLine(x, y, z - radius, x, y, z + radius, r, g, b, 1.0f);
+            };
+            if(showTcpPoints) {
+                constexpr double jetLength = 0.015;
+                for(std::size_t index = 1; index < points.size(); ++index) {
+                    const auto& previous = points[index - 1];
+                    const auto& point = points[index];
+                    if(previous.hasTcpPoint && point.hasTcpPoint && !point.startsNewSegment) {
+                        appendLine(previous.tcpPointX, previous.tcpPointY, previous.tcpPointZ,
+                            point.tcpPointX, point.tcpPointY, point.tcpPointZ, 0.20f, 0.58f, 1.0f, 1.0f);
+                    }
+                }
+                for(const auto& point : points) {
+                    if(!point.hasTcpPoint) {
+                        continue;
+                    }
+                    const double x = point.tcpPointX;
+                    const double y = point.tcpPointY;
+                    const double z = point.tcpPointZ;
+                    appendMarker(x, y, z, 0.004, 1.0f, 0.22f, 0.15f);
+                    if(point.sprayEnabled) {
+                        appendLine(x, y, z, x + point.directionX * jetLength,
+                            y + point.directionY * jetLength, z + point.directionZ * jetLength,
+                            1.0f, 0.56f, 0.18f, 1.0f);
+                    }
+                }
+            }
             if(showSprayPointFrames) {
                 constexpr double axisLength = 0.015;
                 for(const auto& point : points) {
                     if(!point.sprayEnabled) {
+                        continue;
+                    }
+                    if(point.hasTcpPoint) {
+                        appendMarker(point.positionX, point.positionY, point.positionZ,
+                            0.0025, 0.15f, 1.0f, 0.30f);
                         continue;
                     }
                     appendLine(
@@ -2995,6 +3067,7 @@ struct ProjectScene::Impl
 
     ~Impl();
 
+    std::vector<rws_native_planning::ModelJointCoupling::Binding> jointCouplings;
     bool initialized = false;
     double lastRobotPoseUpdateMs = 0.0;
     ProjectSceneCollisionPresentationSystem collisionPresentationSystem;
@@ -3058,9 +3131,14 @@ struct ProjectScene::Impl
     std::unique_ptr<simulation_project::ProjectDocument> pendingProjectDocument;
     std::filesystem::path projectBasePath;
     std::unique_ptr<simulation_runtime::ProjectSimulationRuntime> simulationRuntime;
+    bool nativePlanningPresentation = false;
+    rws_native_planning::VirtualBaffleEnvironment nativeBaffleEnvironment;
     motion_planning::VirtualBaffleEnvironment baffleEnvironment;
+    std::vector<rws_native_planning::VirtualBaffleContact> baffleContacts;
     std::string baffleFailure;
     std::unordered_map<std::string,smrobot::visualization::CustomMeshHandle> baffleMeshes;
+    bool baffleVisibilityOverridden = false;
+    bool baffleVisible = true;
     simulation_runtime::ProjectParallelMechanismRuntime parallelRuntime;
     ProjectScenePreviewOverlayState previewOverlay;
     ProjectSceneDocumentProjectionSystem documentProjectionSystem;
@@ -3080,6 +3158,7 @@ struct ProjectScene::Impl
         collisionPresentationSystem.state().runtimeBuildInProgress;
     std::string& activeCollisionDetectorId =
         collisionPresentationSystem.state().activeDetectorId;
+    bool activeCollisionDetectorOnly = false;
     std::unordered_map<std::string, std::string>& visibleCollisionVariantIds =
         collisionPresentationSystem.state().visibleVariantIds;
     std::unordered_map<std::string, VisibleCollisionVariantFilter>&
@@ -3100,6 +3179,8 @@ struct ProjectScene::Impl
     void drawSprayInspection();
     std::string endEffectorTraceRobotId;
     bool endEffectorTraceVisible = false;
+    std::size_t endEffectorTraceRevision = 0;
+    std::string endEffectorTraceTool;
     std::vector<collision::Vec3> endEffectorTracePoints;
     std::shared_ptr<EndEffectorTracePass> endEffectorTracePass;
     std::shared_ptr<EndEffectorTracePass> telemetryTracePass;
@@ -3201,6 +3282,7 @@ struct ProjectScene::Impl
     std::unordered_map<std::string, std::uint64_t> customMeshKeys;
     // Workbenches can temporarily override object visibility without changing
     // the persisted project document. Focus/reload paths consult this map.
+    bool freeformPlanningViewActive = false;
     std::unordered_map<std::string, bool> sceneObjectVisibilityOverrides;
     std::unordered_map<std::string, std::shared_ptr<assetcore::ModelDesc>> customOverlayModels;
     std::shared_ptr<scenecore::ModelNode> simulationPlateNode;
@@ -3218,11 +3300,16 @@ struct ProjectScene::Impl
     bool coatingTrajectoryPreviewVisible = false;
     bool coatingTrajectoryLinesVisible = true;
     bool coatingSprayPointFramesVisible = true;
+    bool coatingTcpPointsVisible = false;
     CoatingTrajectoryRenderer coatingTrajectoryRenderer;
     ProjectScene::CoatingPredictionDebugState coatingPredictionDebugState;
     ProjectScene::CoatingPredictionDebugVisibility coatingPredictionDebugVisibility;
     std::unordered_map<std::string, bool> coatingModelVisibilityOverrides;
     bool coatingAnalysisActive = false;
+    std::string coatingWorkpieceViewObjectId;
+    bool coatingWorkpieceView() const { return !coatingWorkpieceViewObjectId.empty(); }
+    bool workspaceHardwareHidden() const { return freeformPlanningViewActive || coatingWorkpieceView(); }
+    void updateEnvironmentPassVisibility();
     std::unordered_map<std::string, ProjectScene::DebugLineOverlay> debugLineOverlays;
     CoatingTrajectoryRenderer coatingDebugRenderer;
     void rebuildCoatingLineOverlays();
@@ -3238,6 +3325,7 @@ struct ProjectScene::Impl
     CameraSceneBounds robotLinkBounds(const std::string& robotId, const std::string& linkName) const;
     CameraSceneBounds sceneObjectBounds(const std::string& objectId) const;
     CameraSceneBounds mountedAttachmentBounds(const std::string& attachmentId) const;
+    bool robotVisualAllowed(const std::string& robotId) const;
     void applyMountFrameLinkFocusVisibility();
     void invalidateCollisionRuntime();
     std::vector<simulation_runtime::RuntimeAttachmentRobotContext> attachmentRobotContexts() const;
@@ -3247,10 +3335,16 @@ struct ProjectScene::Impl
     void buildProjectPointClouds();
     void buildProjectToolAttachments();
     void syncProjectToolAttachments();
+    void syncUserFrameWorkpieces(const rws_native_planning::UserFrameBinding& previous);
     void ensureToolAttachmentCollisionObjects();
     bool ensureCollisionRuntimeBuilt();
     void registerRuntimeCollisionObjects();
     void drawSelectedJointFrame();
+    std::string toolTcpPreviewAttachment;
+    simulation_project::TransformDesc toolTcpPreviewPose;
+    std::string selectedToolTcpAssetId;
+    std::string selectedToolTcpFrameId;
+    bool coordinateFrameVisible(const std::string& id, bool defaultVisible) const;
     void drawVisibleObjectFrames();
     const RuntimeToolAttachmentVisual* mountedAttachmentForSourceObject(
         const std::string& objectId) const;
@@ -3274,6 +3368,7 @@ struct ProjectScene::Impl
     void buildToolAssetPreview();
     void updateToolAssetPreviewModel();
     void applyActiveToolAttachmentVisibility();
+    bool toolAttachmentVisualAllowed(const RuntimeToolAttachmentVisual& attachment) const;
     const RuntimeToolAttachmentVisual* activeToolFrameAttachment() const;
     bool cycleActiveToolAttachment(bool reverse);
     bool setActiveToolAttachment(const std::string& id);
@@ -3703,10 +3798,10 @@ CameraSceneBounds ProjectScene::Impl::mountedAttachmentBounds(const std::string&
 void ProjectScene::Impl::applyMountFrameLinkFocusVisibility()
 {
     auto& toolAttachments = attachmentVisualSystem.visuals();
-    const bool showFullScene =
+    const bool showFullScene = coatingWorkpieceView() || (
         !cameraSystem.mountFrameLinkFocusActive() &&
         !cameraSystem.objectFrameObjectFocusActive() &&
-        !cameraSystem.mountedAttachmentFocusActive();
+        !cameraSystem.mountedAttachmentFocusActive());
     for(RuntimeRobot& robot : robots) {
         const bool focusedRobot =
             cameraSystem.mountFrameLinkFocusActive() &&
@@ -3715,7 +3810,8 @@ void ProjectScene::Impl::applyMountFrameLinkFocusVisibility()
             // A pose-only inspection tool has no corresponding robot configuration.
             // Never display a stale arm beside the tool's independent TCP pose.
             robot.visualBridge->rootNode()->setVisible(
-                (showFullScene || focusedRobot) && robot.documentId != sprayInspectionToolRobotId);
+                robotVisualAllowed(robot.documentId) && (showFullScene || focusedRobot) &&
+                robot.documentId != sprayInspectionToolRobotId);
         }
 
         if(!robot.visualBridge) {
@@ -3726,8 +3822,8 @@ void ProjectScene::Impl::applyMountFrameLinkFocusVisibility()
             const std::shared_ptr<scenecore::SceneNode> linkNode = robot.visualBridge->linkNode(linkName);
             if(linkNode) {
                 linkNode->setVisible(
-                    showFullScene ||
-                    (focusedRobot && linkName == cameraSystem.mountFrameFocusLinkName()));
+                    robotVisualAllowed(robot.documentId) && (showFullScene ||
+                    (focusedRobot && linkName == cameraSystem.mountFrameFocusLinkName())));
             }
         }
     }
@@ -3767,6 +3863,7 @@ void ProjectScene::Impl::applyMountFrameLinkFocusVisibility()
             })) {
             visible = false;
         }
+        if(coatingWorkpieceView() && object.documentId != coatingWorkpieceViewObjectId) visible = false;
         if(object.visualNode) {
             object.visualNode->setVisible(visible);
         }
@@ -3782,7 +3879,7 @@ void ProjectScene::Impl::applyMountFrameLinkFocusVisibility()
                 attachment.documentId == cameraSystem.mountedAttachmentFocusId());
         robot_render::MountedAttachmentVisualBridge::setVisible(
             attachment.visual,
-            attachmentVisible);
+            attachmentVisible && !workspaceHardwareHidden());
     }
 }
 
@@ -3894,6 +3991,9 @@ void ProjectScene::Impl::buildProjectRobots()
         }
         robots.emplace_back(*parallelRobot);
         RuntimeRobot& runtime = robots.back();
+        if(robotDesc.sourceType != "simscape" && robotDesc.sourceType != "Simscape")
+            jointCouplings.push_back(rws_native_planning::ModelJointCoupling::load(
+                runtime.model, runtime.simulationRobot->sourcePath));
         runtime.sprayNozzleLinkName = integratedSprayNozzleLinkName(runtime.model);
         runtime.sprayNozzleLocalTransform = inferIntegratedSprayNozzleLocalTransform(
             runtime.model,
@@ -4237,6 +4337,10 @@ void ProjectScene::Impl::buildProjectToolAttachments()
         runtime.worldTcp = mountedAttachment.transform.worldTcp;
         if(const simulation_project::FunctionalFrameView* frame = primaryFunctionalFrame(*asset)) {
             runtime.functionalFrameType = frame->frameType;
+            if(frame->frameType == "tcp") {
+                runtime.assetMountToTcp = ProjectRuntimeBuilder::makeTransform(frame->assetMountToFrame);
+                runtime.worldTcp = runtime.worldToolMount * runtime.assetMountToTcp;
+            }
         }
         runtime.hasSensorIntrinsics = asset->hasSensorIntrinsics;
         runtime.sensorIntrinsics = asset->sensorIntrinsics;
@@ -4365,13 +4469,15 @@ void ProjectScene::Impl::syncProjectToolAttachments()
         attachment.linkToMount = mountedAttachment->transform.linkToMount;
         attachment.mountToAssetMount = mountedAttachment->transform.mountToAttachmentMount;
         attachment.assetMountToVisual = mountedAttachment->visual.attachmentMountToVisual;
-        attachment.assetMountToTcp = mountedAttachment->visual.attachmentMountToTcp;
+        if(attachment.functionalFrameType != "tcp") attachment.assetMountToTcp = mountedAttachment->visual.attachmentMountToTcp;
         attachment.worldLink = mountedAttachment->transform.worldLink;
         attachment.worldRobotMount = mountedAttachment->transform.worldRobotMount;
         attachment.worldToolMount = mountedAttachment->transform.worldAttachmentMount;
         attachment.worldVisual = mountedAttachment->transform.worldVisual;
         attachment.worldTcp = mountedAttachment->transform.worldTcp;
-        if(!attachment.functionalFrameType.empty()) {
+        if(attachment.functionalFrameType == "tcp") {
+            attachment.worldTcp = attachment.worldToolMount * attachment.assetMountToTcp;
+        } else if(!attachment.functionalFrameType.empty()) {
             const simulation_runtime::RuntimeAttachmentFunctionalFrame* functionalFrame =
                 mountedAttachments.functionalFrame(
                     attachment.documentId,
@@ -4725,43 +4831,44 @@ void ProjectScene::Impl::drawSelectedObjectFrame()
 
 void ProjectScene::Impl::drawVisibleObjectFrames()
 {
-    if(cameraSystem.objectFrameObjectFocusActive()) {
+    if(cameraSystem.objectFrameObjectFocusActive() && toolTcpPreviewAttachment.empty()) {
         return;
     }
 
     scenecore::DebugDraw& debug = renderer.debug();
     const glm::vec4 frameColor(0.1f, 1.0f, 0.65f, 1.0f);
-    const auto visibleFrame=[&](const std::string& id) {
-        for(const auto& ext:document().extensions) if(ext.key=="rws.frame."+id) {
-            const auto state=QJsonDocument::fromJson(QByteArray::fromStdString(ext.serializedPayload)).object();
-            return !state.value("deleted").toBool(false) && state.value("visible").toBool(true);
-        }
-        return true;
-    };
-    if(visibleFrame("world")) drawFrameMarker(debug,collision::Transform3::Identity(),0.30f,glm::vec4(0.92f,0.95f,0.98f,1.0f),1.3f);
+    if(coordinateFrameVisible("world", false)) drawFrameMarker(debug,collision::Transform3::Identity(),0.30f,glm::vec4(0.92f,0.95f,0.98f,1.0f),1.3f);
     for(const auto& attachment:attachmentVisualSystem.visuals()) {
-        if(!attachment.visible || !visibleFrame("tcp:"+attachment.documentId)) continue;
-        const simulation_project::AttachmentAssetDesc* asset=nullptr;
-        for(const auto& mounted:document().mountedAttachments) if(mounted.id==attachment.documentId)
-            for(const auto& definition:document().attachmentAssets) if(definition.id==mounted.assetId) asset=&definition;
-        if(asset && std::any_of(asset->functionalFrames.begin(),asset->functionalFrames.end(),[](const auto& f){return f.frameType=="tcp";}))
-            drawFrameMarker(debug,attachment.worldTcp,0.14f,glm::vec4(1.0f,0.1f,0.1f,1.0f));
-    }
-    if(visibleFrame("user")) {
-        simulation_project::TransformDesc userPose;
-        for(const auto& ext:document().extensions) if(ext.key=="rws.user_frame") {
-            const auto o=QJsonDocument::fromJson(QByteArray::fromStdString(ext.serializedPayload)).object();
-            userPose.x=o.value("x").toDouble(); userPose.y=o.value("y").toDouble(); userPose.z=o.value("z").toDouble();
-            userPose.roll=o.value("roll").toDouble(); userPose.pitch=o.value("pitch").toDouble(); userPose.yaw=o.value("yaw").toDouble();
+        if(!toolAttachmentVisualAllowed(attachment)) continue;
+        if(attachment.documentId == toolTcpPreviewAttachment) {
+            const auto world = attachment.worldToolMount * ProjectRuntimeBuilder::makeTransform(toolTcpPreviewPose);
+            drawFrameMarker(debug,world,0.22f,glm::vec4(1.0f,0.75f,0.15f,1.0f),2.2f);
         }
-        drawFrameMarker(debug,ProjectRuntimeBuilder::makeTransform(userPose),0.22f,glm::vec4(1.0f,0.65f,0.1f,1.0f),1.3f);
+        if(!attachment.visible) continue;
+        const auto& assets = document().attachmentAssets;
+        const auto asset = std::find_if(assets.begin(), assets.end(), [&](const auto& a){return a.id==attachment.toolAssetId;});
+        if(asset==assets.end()) continue;
+        const auto active = robot_qt_viewer::activeTcp(asset->functionalFrames);
+        for(auto it=asset->functionalFrames.begin(); it!=asset->functionalFrames.end(); ++it) {
+            if(it->frameType!="tcp" || !coordinateFrameVisible(robot_qt_viewer::tcpStateKey(asset->id,it->id),it==active)) continue;
+            if(it==active && !coordinateFrameVisible("tcp:"+attachment.documentId, true)) continue;
+            const auto world = attachment.worldToolMount * ProjectRuntimeBuilder::makeTransform(it->assetMountToFrame);
+            drawFrameMarker(debug,world,it==active ? 0.14f : 0.10f,it==active ? glm::vec4(1,0.1f,0.1f,1) : frameColor);
+        }
+    }
+    if(!freeformPlanningViewActive && coordinateFrameVisible("user", false)) {
+        const auto world = simulationRuntime
+            ? rws_native_planning::UserFrameBinding::resolve(document(), *simulationRuntime).world
+            : rws_native_planning::UserFrameBinding::read(document()).world;
+        drawFrameMarker(debug,world,0.22f,glm::vec4(1.0f,0.65f,0.1f,1.0f),1.3f);
     }
     for(const simulation_project::SceneObjectDesc& object : document().objects) {
         const RuntimeSceneObject* runtimeObject =
             object.visible ? findRuntimeObject(objects, object.id) : nullptr;
         const RuntimeToolAttachmentVisual* sourceAttachment =
             object.visible ? nullptr : mountedAttachmentForSourceObject(object.id);
-        if(runtimeObject == nullptr && sourceAttachment == nullptr) {
+        if(runtimeObject == nullptr &&
+            (sourceAttachment == nullptr || !toolAttachmentVisualAllowed(*sourceAttachment))) {
             continue;
         }
         const collision::Transform3 objectWorld =
@@ -5971,12 +6078,18 @@ void ProjectScene::update(double timeSeconds, bool updateCollisionPresentation)
     m_impl->renderer.setCurrentTime(static_cast<float>(timeSeconds));
 
     const auto poseStart = std::chrono::steady_clock::now();
-    m_impl->parallelRuntime.update(timeSeconds);
-    for(RuntimeRobot& robot : m_impl->robots) {
-        ProjectRuntimeBuilder::updateRobotPose(robot);
+    // Standalone tool previews are initialized render scenes without a project
+    // runtime. Keep their camera/render updates, but never dereference it.
+    if(m_impl->simulationRuntime) {
+        const auto previousUser=rws_native_planning::UserFrameBinding::resolve(m_impl->document(),*m_impl->simulationRuntime);
+        m_impl->parallelRuntime.update(timeSeconds);
+        for(RuntimeRobot& robot : m_impl->robots) {
+            ProjectRuntimeBuilder::updateRobotPose(robot);
+        }
+        m_impl->stewartPresentationSystem.applyAllVisualOverrides(m_impl->robots);
+        m_impl->syncProjectToolAttachments();
+        m_impl->syncUserFrameWorkpieces(previousUser);
     }
-    m_impl->stewartPresentationSystem.applyAllVisualOverrides(m_impl->robots);
-    m_impl->syncProjectToolAttachments();
     m_impl->lastRobotPoseUpdateMs = elapsedMilliseconds(poseStart);
 
     if(updateCollisionPresentation) refreshCollisionPresentation();
@@ -5984,6 +6097,7 @@ void ProjectScene::update(double timeSeconds, bool updateCollisionPresentation)
 
 void ProjectScene::rebuildVirtualBaffles()
 {
+    if(m_impl->nativePlanningPresentation) { rebuildNativeVirtualBaffles(); return; }
     if(!m_impl->simulationRuntime)return;
     clearCustomMeshes("rws.virtual_baffles");m_impl->baffleMeshes.clear();
     if(!m_impl->collisionQueriesEnabled)return;
@@ -6004,6 +6118,7 @@ void ProjectScene::rebuildVirtualBaffles()
 }
 std::string ProjectScene::virtualBaffleStatus()
 {
+    if(m_impl->nativePlanningPresentation) return nativeVirtualBaffleStatus();
     if(m_impl->simulationRuntime){
         auto& runtime=*m_impl->simulationRuntime;
         for(const auto& robot:m_impl->robots){if(!robot.instance)continue;std::vector<std::string> names;std::vector<double> values;
@@ -6019,18 +6134,18 @@ std::string ProjectScene::virtualBaffleStatus()
     auto status=m_impl->baffleEnvironment.status();status["module_enabled"]=m_impl->collisionQueriesEnabled;status["in_collision"]=m_impl->collisionQueriesEnabled && !m_impl->baffleFailure.empty();status["state_diagnostic"]=m_impl->baffleFailure;return status.dump();
 }
 
-void ProjectScene::refreshCollisionPresentation(bool submitOverlays)
+void ProjectScene::refreshCollisionPresentation(bool submitOverlays, bool query)
 {
     if(!m_impl->initialized) return;
 
-    if(m_impl->collisionQueriesEnabled) {
+    if(query && m_impl->collisionQueriesEnabled) {
         const auto worldUpdateStart = std::chrono::steady_clock::now();
         m_impl->collisionScene.update();
         m_impl->lastCollisionWorldUpdateMs = elapsedMilliseconds(worldUpdateStart);
     } else {
         m_impl->lastCollisionWorldUpdateMs = 0.0;
     }
-    if(m_impl->collisionQueriesEnabled) virtualBaffleStatus();
+    if(query && m_impl->collisionQueriesEnabled) virtualBaffleStatus();
     ++m_impl->collisionQueryFrame;
 
     ProjectCollisionDetectorRuntime* activeDetector = m_impl->activeCollisionDetector();
@@ -6042,7 +6157,8 @@ void ProjectScene::refreshCollisionPresentation(bool submitOverlays)
     double totalCheckMs = 0.0;
     double totalDistanceMs = 0.0;
     for(ProjectCollisionDetectorRuntime& detector : m_impl->collisionDetectors) {
-        if(m_impl->collisionQueriesEnabled && detector.enabled && detector.valid) {
+        if(m_impl->activeCollisionDetectorOnly && &detector != activeDetector) continue;
+        if(query && m_impl->collisionQueriesEnabled && detector.enabled && detector.valid) {
             const bool isActive = &detector == activeDetector;
             const bool wasMissingResult = !detector.hasResult;
 
@@ -6100,7 +6216,7 @@ void ProjectScene::refreshCollisionPresentation(bool submitOverlays)
                     activeCollidingObjects.insert(detectorObjects.begin(), detectorObjects.end());
                 }
             }
-        } else {
+        } else if(query) {
             detector.lastResult.clear();
             detector.hasResult = false;
             detector.effectiveIncludePairCount = 0;
@@ -6282,6 +6398,8 @@ void ProjectScene::refreshCollisionPresentation(bool submitOverlays)
     const auto auxFramesStart = std::chrono::steady_clock::now();
     m_impl->environmentSystem.submit(m_impl->renderer.debug());
     m_impl->drawSelectedJointFrame();
+    if(!m_impl->freeformPlanningViewActive) for(const auto& pose : selectedToolTcpPreviewPoses())
+        drawFrameMarker(m_impl->renderer.debug(), pose, 0.18f, glm::vec4(1.0f, 0.75f, 0.15f, 1.0f), 2.2f);
     m_impl->drawVisibleObjectFrames();
     m_impl->drawSelectedObjectFrame();
     m_impl->drawPreviewRobotMountFrames();
@@ -6330,17 +6448,37 @@ void ProjectScene::render()
 
     m_impl->sceneGraph.update();
     m_impl->renderer.updateSceneUBO(m_impl->sceneGraph, mainCameraNode.get());
-    const auto environmentCameraPosition = mainCameraNode->camera()->position();
-    m_impl->modelEnvironment.withView(glm::vec3(environmentCameraPosition.x(), environmentCameraPosition.y(), environmentCameraPosition.z()),
-        m_impl->environmentSelection.cutaway, [&]() { m_impl->renderer.render(m_impl->sceneGraph); });
+    const auto position = mainCameraNode->camera()->position();
+    const bool workpieceView = m_impl->coatingWorkpieceView();
+    // Other workbenches may retain presentation meshes, such as virtual
+    // collision baffles. Hide these nodes for the drawing pass only.
+    std::vector<std::shared_ptr<scenecore::SceneNode>> temporarilyHidden;
+    if(workpieceView) {
+        const auto hide = [&](const std::shared_ptr<scenecore::SceneNode>& node) {
+            if(node && node->visible()) {
+                temporarilyHidden.push_back(node);
+                node->setVisible(false);
+            }
+        };
+        hide(m_impl->attachmentVisualSystem.preview().rootNode);
+        for(const auto& item : m_impl->customMeshes) {
+            hide(item.second.node);
+        }
+    }
+    struct RestoreNodes {
+        const std::vector<std::shared_ptr<scenecore::SceneNode>>& nodes;
+        ~RestoreNodes() { for(const auto& node : nodes) node->setVisible(true); }
+    } restoreNodes{temporarilyHidden};
+    m_impl->modelEnvironment.withView(glm::vec3(position.x(), position.y(), position.z()),
+        m_impl->environmentSelection.cutaway, workpieceView, [&]() { m_impl->renderer.render(m_impl->sceneGraph); });
 
     const auto coatingCamera = m_impl->cameraSystem.mainCameraNode()->camera();
-    if(coatingCamera) {
-        const auto mvp = coatingCamera->projection() * coatingCamera->view();
+    if(coatingCamera && !m_impl->freeformPlanningViewActive) {
+        const auto mvp = trajectoryProjection(coatingCamera->projection()) * coatingCamera->view();
         m_impl->coatingTrajectoryRenderer.draw(mvp);
         m_impl->coatingDebugRenderer.vertices.clear();
         for(const auto& item : m_impl->debugLineOverlays) {
-            if(!item.second.visible) continue;
+            if(!item.second.visible || (workpieceView && item.second.ownerId != "coatingAnalysis")) continue;
             for(const auto& segment : item.second.segments) {
                 for(const auto& point : {segment.startWorld, segment.endWorld}) {
                     m_impl->coatingDebugRenderer.vertices.push_back({float(point.x),float(point.y),float(point.z),float(segment.color.r),float(segment.color.g),float(segment.color.b),float(segment.color.a)});
@@ -7849,6 +7987,9 @@ bool ProjectScene::setRobotBaseTransform(
     const simulation_project::TransformDesc& transform)
 {
     RuntimeRobot* robot = findRuntimeRobot(m_impl->robots, robotId);
+    std::optional<rws_native_planning::UserFrameBinding> previousUser;
+    if(m_impl->simulationRuntime)
+        previousUser = rws_native_planning::UserFrameBinding::resolve(m_impl->document(), *m_impl->simulationRuntime);
     if(robot == nullptr) {
         return false;
     }
@@ -7861,6 +8002,8 @@ bool ProjectScene::setRobotBaseTransform(
     }
     m_impl->stewartPresentationSystem.applyAllVisualOverrides(m_impl->robots);
     m_impl->syncProjectToolAttachments();
+    if(previousUser) m_impl->syncUserFrameWorkpieces(*previousUser);
+    if(robotId == m_impl->endEffectorTraceRobotId) clearEndEffectorTrace();
     return true;
 }
 
@@ -7870,6 +8013,9 @@ bool ProjectScene::setRobotJointValue(
     double value)
 {
     RuntimeRobot* robot = findRuntimeRobot(m_impl->robots, robotId);
+    std::optional<rws_native_planning::UserFrameBinding> previousUser;
+    if(m_impl->simulationRuntime)
+        previousUser = rws_native_planning::UserFrameBinding::resolve(m_impl->document(), *m_impl->simulationRuntime);
     if(robot == nullptr) {
         return false;
     }
@@ -7882,6 +8028,7 @@ bool ProjectScene::setRobotJointValue(
     }
     m_impl->stewartPresentationSystem.applyAllVisualOverrides(m_impl->robots);
     m_impl->syncProjectToolAttachments();
+    if(previousUser) m_impl->syncUserFrameWorkpieces(*previousUser);
     return true;
 }
 
@@ -7889,6 +8036,9 @@ bool ProjectScene::setRobotJointValues(const std::string& robotId,
     const std::vector<std::string>& jointNames, const std::vector<double>& values)
 {
     const auto* robot = m_impl->parallelRuntime.robot(robotId);
+    std::optional<rws_native_planning::UserFrameBinding> previousUser;
+    if(m_impl->simulationRuntime)
+        previousUser = rws_native_planning::UserFrameBinding::resolve(m_impl->document(), *m_impl->simulationRuntime);
     if(robot == nullptr || jointNames.empty() || jointNames.size() != values.size() ||
         !m_impl->simulationRuntime) {
         return false;
@@ -7916,17 +8066,23 @@ bool ProjectScene::setRobotJointValues(const std::string& robotId,
     }
     m_impl->stewartPresentationSystem.applyAllVisualOverrides(m_impl->robots);
     m_impl->syncProjectToolAttachments();
+    if(previousUser) m_impl->syncUserFrameWorkpieces(*previousUser);
     return true;
 }
 
-bool ProjectScene::setRobotJointValuesByDof(const std::vector<double>& values,
-    std::string* matchedRobotId)
+bool ProjectScene::setRobotJointValuesByDof(const std::vector<double>& values, std::string* matchedRobotId)
+{
+    return setRobotControllerJointValuesByDof({}, values, matchedRobotId);
+}
+bool ProjectScene::setRobotControllerJointValuesByDof(const std::string& preferredRobotId,
+    const std::vector<double>& values, std::string* matchedRobotId)
 {
     if(matchedRobotId) matchedRobotId->clear();
     if(values.empty() || !std::all_of(values.begin(), values.end(),
         [](double value) { return std::isfinite(value); })) return false;
     const RuntimeRobot* candidate = nullptr;
     for(const RuntimeRobot& runtime : m_impl->robots) {
+        if(!preferredRobotId.empty() && runtime.documentId != preferredRobotId) continue;
         if(runtime.model.dof() != values.size()) continue;
         if(candidate) return false;
         candidate = &runtime;
@@ -7951,7 +8107,8 @@ bool ProjectScene::setRobotJointValuesByDof(const std::vector<double>& values,
     // reports J3 relative to the horizontal (its J2/J3 mechanical coupling).
     // Recognize this specific model AND its axis convention; never apply the
     // correction to arbitrary six-axis robots or already coupled models.
-    bool fanucSerial = numberedAxes && values.size() == 6 && model.name == "m710ic_50";
+    bool fanucSerial = numberedAxes && values.size() == 6 && model.name == "m710ic_50" &&
+        !rws_native_planning::ModelJointCoupling::binding(model);
     const std::array<Eigen::Vector3d, 6> fanucAxes = {{
         {0., 0., 1.}, {0., 1., 0.}, {0., -1., 0.},
         {-1., 0., 0.}, {0., -1., 0.}, {-1., 0., 0.}}};
@@ -8384,11 +8541,13 @@ ProjectScene::RobotForwardKinematics ProjectScene::robotForwardKinematics(
     struct Snapshot {
         robot::RobotModel model;
         robotinstance::RobotInstance instance;
+        rws_native_planning::ModelJointCoupling::Binding coupling;
         explicit Snapshot(const RuntimeRobot& source)
-            : model(source.model), instance(model) {
+            : model(source.model), instance(model),
+              coupling(rws_native_planning::ModelJointCoupling::copyBinding(source.model, model)) {
             instance.setBaseTransform(source.instance->getState().baseTransform);
             instance.setJoints(source.instance->getState().q);
-            instance.update();
+            rws_native_planning::ModelJointCoupling::update(instance);
         }
     };
     auto snapshot = std::make_shared<Snapshot>(*robot);
@@ -8399,7 +8558,7 @@ ProjectScene::RobotForwardKinematics ProjectScene::robotForwardKinematics(
         for(std::size_t i = 0; i < indices.size(); ++i) {
             snapshot->instance.setJoint(indices[i], joints[i]);
         }
-        snapshot->instance.update();
+        rws_native_planning::ModelJointCoupling::update(snapshot->instance);
         return snapshot->instance.getLinkTransform(linkName) * localTcp;
     };
 }
@@ -9550,40 +9709,46 @@ void ProjectScene::setCoatingTrajectoryPreview(
     const std::vector<CoatingTrajectoryPreviewPoint>& points,
     bool visible,
     bool showTrajectoryLines,
-    bool showSprayPointFrames)
+    bool showSprayPointFrames,
+    bool showTcpPoints)
 {
     if(points.empty()){setSprayDirectionArrow({}, {},false);setSprayReferencePaths({},{});}
     m_impl->coatingTrajectoryPreview = points;
     m_impl->coatingTrajectoryLinesVisible = showTrajectoryLines;
     m_impl->coatingSprayPointFramesVisible = showSprayPointFrames;
+    m_impl->coatingTcpPointsVisible = showTcpPoints;
     m_impl->coatingTrajectoryPreviewVisible = visible && !points.empty()
-        && (showTrajectoryLines || showSprayPointFrames);
+        && (showTrajectoryLines || showSprayPointFrames || showTcpPoints);
     m_impl->coatingTrajectoryRenderer.setTrajectory(
         m_impl->coatingTrajectoryPreview,
         m_impl->coatingTrajectoryPreviewVisible,
         m_impl->coatingTrajectoryLinesVisible,
-        m_impl->coatingSprayPointFramesVisible);
+        m_impl->coatingSprayPointFramesVisible,
+        m_impl->coatingTcpPointsVisible);
     m_impl->rebuildCoatingLineOverlays();
 }
 
 bool ProjectScene::setCoatingTrajectoryPreviewVisible(
     bool visible,
     bool showTrajectoryLines,
-    bool showSprayPointFrames)
+    bool showSprayPointFrames,
+    bool showTcpPoints)
 {
     m_impl->coatingTrajectoryLinesVisible = showTrajectoryLines;
     m_impl->coatingSprayPointFramesVisible = showSprayPointFrames;
+    m_impl->coatingTcpPointsVisible = showTcpPoints;
     m_impl->coatingTrajectoryPreviewVisible = visible
         && !m_impl->coatingTrajectoryPreview.empty()
-        && (showTrajectoryLines || showSprayPointFrames);
+        && (showTrajectoryLines || showSprayPointFrames || showTcpPoints);
     m_impl->coatingTrajectoryRenderer.setTrajectory(
         m_impl->coatingTrajectoryPreview,
         m_impl->coatingTrajectoryPreviewVisible,
         m_impl->coatingTrajectoryLinesVisible,
-        m_impl->coatingSprayPointFramesVisible);
+        m_impl->coatingSprayPointFramesVisible,
+        m_impl->coatingTcpPointsVisible);
     m_impl->rebuildCoatingLineOverlays();
     return !visible || (!m_impl->coatingTrajectoryPreview.empty()
-        && (showTrajectoryLines || showSprayPointFrames));
+        && (showTrajectoryLines || showSprayPointFrames || showTcpPoints));
 }
 
 void ProjectScene::setCoatingPredictionDebugState(
@@ -9643,6 +9808,7 @@ void ProjectScene::setCoatingAnalysisView(bool active)
 {
     m_impl->coatingAnalysisActive = active;
     if(!active) {
+        setCoatingWorkpieceView({});
         m_impl->coatingModelVisibilityOverrides.clear();
         m_impl->applyMountFrameLinkFocusVisibility();
         m_impl->rebuildCoatingLineOverlays();
@@ -9882,12 +10048,14 @@ ProjectSceneTrianglePickResult ProjectScene::pickTriangleScreenPoint(int x, int 
     return best;
 }
 
-void ProjectScene::setSprayDirectionArrow(const Eigen::Vector3d& origin, const Eigen::Vector3d& target, bool visible)
+void ProjectScene::setSprayDirectionArrow(const Eigen::Vector3d& origin, const Eigen::Vector3d& target,
+    bool visible, bool tcpAxisHint)
 {
-    const std::string key="sprayDirection\nfirstPoint";
+    const std::string owner = tcpAxisHint ? "tcpAxisHint" : "sprayDirection";
+    const std::string key = owner + "\nfirstPoint";
     m_impl->debugLineOverlays.erase(key);
     if(!visible || !origin.allFinite() || !target.allFinite() || (target-origin).norm()<1e-9)return;
-    DebugLineOverlay overlay;overlay.ownerId="sprayDirection";overlay.overlayId="firstPoint";
+    DebugLineOverlay overlay;overlay.ownerId=owner;overlay.overlayId="firstPoint";
     const auto segment=[&](const Eigen::Vector3d& a,const Eigen::Vector3d& b) {
         DebugLineSegment line;line.startWorld={a.x(),a.y(),a.z()};line.endWorld={b.x(),b.y(),b.z()};
         line.color={1.0,0.9,0.0,1.0};overlay.segments.push_back(line);
@@ -9940,4 +10108,535 @@ void ProjectScene::setTrajectoryHighlightRange(int first,int last)
 {
     m_impl->trajectoryHighlightFirst=first; m_impl->trajectoryHighlightLast=last;
     m_impl->rebuildTrajectoryLines();
+}
+
+void ProjectScene::appendEndEffectorTraceJointPath(const std::string& robotId,
+    const std::vector<std::string>& jointNames, const std::vector<std::vector<double>>& samples)
+{
+    if(!m_impl->endEffectorTraceVisible || robotId != m_impl->endEffectorTraceRobotId || samples.empty()) return;
+    const auto tool = activeToolAttachmentId();
+    if(!m_impl->endEffectorTracePoints.empty() && tool != m_impl->endEffectorTraceTool) clearEndEffectorTrace();
+    m_impl->endEffectorTraceTool = tool;
+    const auto fk = robotForwardKinematics(robotId, jointNames, true);
+    if(!fk) { clearEndEffectorTrace(); return; }
+    const auto append = [&](const std::vector<double>& q) {
+        const Eigen::Vector3d p = fk(q).translation();
+        auto& points = m_impl->endEffectorTracePoints;
+        if(!p.allFinite()) { clearEndEffectorTrace(); return; }
+        if(points.size() >= 250000) { clearEndEffectorTrace(); m_impl->endEffectorTraceTool = tool; }
+        if(points.empty() || (points.back()-p).squaredNorm()>1e-12) {
+            points.push_back(p);
+            if(m_impl->endEffectorTracePass) m_impl->endEffectorTracePass->append(toGlmVec3(p));
+        }
+    };
+    for(std::size_t i=0; i<samples.size(); ++i) {
+        const auto& q = samples[i];
+        if(q.size()!=jointNames.size() || !std::all_of(q.begin(),q.end(),[](double v){return std::isfinite(v);})) {
+            clearEndEffectorTrace(); return;
+        }
+        if(i==0) { append(q); continue; }
+        double delta=0;
+        for(std::size_t j=0;j<q.size();++j) delta=std::max(delta,std::abs(q[j]-samples[i-1][j]));
+        const auto steps=std::size_t(std::clamp(std::ceil(delta/0.00872664626),1.0,4096.0));
+        auto interpolated=q;
+        for(std::size_t n=1;n<=steps;++n) {
+            for(std::size_t j=0;j<q.size();++j) interpolated[j]=samples[i-1][j]+(q[j]-samples[i-1][j])*double(n)/steps;
+            append(interpolated);
+        }
+    }
+}
+
+bool ProjectScene::applyToolTcpDocument(const simulation_project::ProjectDocument& document)
+{
+    if(!m_impl->initialized || !m_impl->simulationRuntime) return false;
+    // Refresh metadata and attachment bindings while keeping the current render scene and camera.
+    const auto result = m_impl->simulationRuntime->refreshProjectConfiguration(document,m_impl->projectBasePath);
+    if(!result.success) {
+        LOG_WARNING("rs2026") << "Tool TCP configuration refresh rejected: " << result.message;
+        return false;
+    }
+    auto& visuals = m_impl->attachmentVisualSystem.visuals();
+    for(auto& visual : visuals) {
+        const auto instance = std::find_if(document.mountedAttachments.begin(),document.mountedAttachments.end(),
+            [&](const auto& item){return item.id==visual.documentId;});
+        if(instance==document.mountedAttachments.end()) continue;
+        const auto asset = std::find_if(document.attachmentAssets.begin(),document.attachmentAssets.end(),
+            [&](const auto& item){return item.id==instance->assetId;});
+        if(asset==document.attachmentAssets.end()) continue;
+        visual.toolAssetId=asset->id;
+        visual.assetKind=asset->assetKind;
+        visual.assetType=asset->assetType;
+        const auto selected = robot_qt_viewer::activeTcp(asset->functionalFrames);
+        if(selected==asset->functionalFrames.end()) continue;
+        const auto local = ProjectRuntimeBuilder::makeTransform(selected->assetMountToFrame);
+        if(!local.matrix().isApprox(visual.assetMountToTcp.matrix()) || visual.functionalFrameType!="tcp")
+            clearEndEffectorTrace();
+        visual.functionalFrameType="tcp";
+        visual.assetMountToTcp=local;
+        visual.worldTcp=visual.worldToolMount*local;
+    }
+    return true;
+}
+
+void ProjectScene::clearToolTcpPreview()
+{
+    m_impl->toolTcpPreviewAttachment.clear();
+}
+
+void ProjectScene::drawTrajectoryKinematicsLabels(QPainter& painter, int width, int height,
+    bool showSpeed, bool showAcceleration, const std::vector<CoatingTrajectoryPreviewPoint>* predicted) const
+{
+    if ((!predicted && !m_impl->coatingTrajectoryPreviewVisible) || width <= 0 || height <= 0) return;
+    const auto node = m_impl->cameraSystem.mainCameraNode();
+    if (!node || !node->camera()) return;
+    const Eigen::Matrix4f projection = trajectoryProjection(node->camera()->projection()) * node->camera()->view();
+    const QRect viewport(0, 0, width, height);
+    QRegion occupied;
+    painter.setRenderHint(QPainter::TextAntialiasing);
+    const QFontMetrics metrics(painter.font());
+    const auto& points = predicted ? *predicted : m_impl->coatingTrajectoryPreview;
+    for (const auto& point : points) {
+        const bool hasSpeed = showSpeed && point.captureSpeedMmS >= 0 && std::isfinite(point.captureSpeedMmS);
+        const bool hasAcceleration = showAcceleration && std::isfinite(point.captureAccelerationMps2);
+        if (!hasSpeed && !hasAcceleration) continue;
+        const Eigen::Vector4f clip = projection * Eigen::Vector4f(float(point.captureLabelX),
+            float(point.captureLabelY), float(point.captureLabelZ), 1.f);
+        if (!clip.allFinite() || clip.w() <= 0 || clip.head<3>().cwiseAbs().maxCoeff() > clip.w()) continue;
+        const QPoint anchor(qRound((1 + clip.x()/clip.w()) * width/2.0),
+                            qRound((1 - clip.y()/clip.w()) * height/2.0));
+        if (occupied.contains(anchor)) continue;
+        const QString speed = hasSpeed ? (point.captureSpeedSamePoll ? QString(QChar(0x2248)) : QString())
+            + QString::number(point.captureSpeedMmS, 'f', 1) + QStringLiteral(" mm/s") : QString();
+        const QString acceleration = hasAcceleration ? (point.captureAccelerationApproximate ? QString(QChar(0x2248)) : QString())
+            + QString::number(point.captureAccelerationMps2, 'f', 2) + QStringLiteral(" m/s") + QChar(0x00b2) : QString();
+        const int rowHeight = metrics.height()+2;
+        const int rows = int(hasSpeed) + int(hasAcceleration);
+        const QRect box(anchor.x()+3, anchor.y()-rows*rowHeight,
+                        std::max(metrics.horizontalAdvance(speed), metrics.horizontalAdvance(acceleration))+6, rows*rowHeight);
+        if (!viewport.contains(box) || occupied.intersects(box)) continue;
+        painter.fillRect(box, QColor(20, 23, 28, 210));
+        if(hasSpeed) {
+            painter.setPen(point.captureSpeedRatio >= 0
+                ? QColor::fromHsvF((1.0-point.captureSpeedRatio)*0.66,0.48,1.0)
+                : QColor(131, 205, 249));
+            painter.drawText(QRect(box.topLeft(), QSize(box.width(), rowHeight)), Qt::AlignCenter, speed);
+        }
+        if(hasAcceleration) {
+            painter.setPen(QColor(245, 174, 92));
+            painter.drawText(QRect(box.x(), box.bottom()-rowHeight+1, box.width(), rowHeight), Qt::AlignCenter, acceleration);
+        }
+        occupied += box.adjusted(-3,-2,3,2);
+    }
+}
+
+
+ProjectScene::EndEffectorTraceState ProjectScene::endEffectorTraceState() const
+{
+    EndEffectorTraceState state;
+    state.enabled = m_impl->endEffectorTraceVisible;
+    state.robotId = m_impl->endEffectorTraceRobotId;
+    state.pointCount = m_impl->endEffectorTracePoints.size();
+    state.revision = m_impl->endEffectorTraceRevision;
+    collision::Transform3 tcp;
+    state.valid = !state.robotId.empty() && m_impl->sprayNozzleWorldTransform(state.robotId, tcp);
+    return state;
+}
+
+bool ProjectScene::renderRobotJointPreview(const std::string& robotId,
+    const std::vector<std::string>& names, const std::vector<double>& values)
+{
+    std::vector<double> original;
+    for(const auto& name:names) {
+        double value=0;
+        if(!robotJointValue(robotId,name,value))return false;
+        original.push_back(value);
+    }
+    // Restore presentation data as well as joints. An overlay must never leak
+    // candidate contacts or nearest points into SDK snapshots of the real pose.
+    auto detectors=m_impl->collisionDetectors;
+    auto contacts=m_impl->baffleContacts;
+    auto failure=m_impl->baffleFailure;
+    const auto queryFrame=m_impl->collisionQueryFrame;
+    if(!setRobotJointValues(robotId,names,values))return false;
+    const auto restore=[&]() {
+        setRobotJointValues(robotId,names,original);
+        m_impl->collisionDetectors=std::move(detectors);
+        m_impl->baffleContacts=std::move(contacts);
+        m_impl->baffleFailure=std::move(failure);
+        m_impl->collisionQueryFrame=queryFrame;
+        // Highlight the restored pose from its saved query, without a second
+        // complete mesh/distance query on the GUI thread after every paint.
+        refreshCollisionPresentation(false,false);
+    };
+    try {
+        refreshCollisionPresentation();
+        render();
+    } catch(...) {restore();throw;}
+    restore();
+    return true;
+}
+
+bool ProjectScene::sceneMountedAttachmentVisible(const std::string& attachmentId, bool& visible) const
+{
+    const auto& attachments = m_impl->attachmentVisualSystem.visuals();
+    const auto it = std::find_if(attachments.begin(), attachments.end(), [&](const auto& attachment) {
+        return attachment.documentId == attachmentId;
+    });
+    if(it == attachments.end() || !it->visual.rootNode) return false;
+    visible = it->visual.rootNode->visible();
+    return true;
+}
+
+bool ProjectScene::sceneRobotVisible(const std::string& robotId, bool& visible) const
+{
+    const RuntimeRobot* robot = findRuntimeRobot(m_impl->robots, robotId);
+    if(robot == nullptr || !robot->visualBridge || !robot->visualBridge->rootNode()) {
+        return false;
+    }
+    visible = robot->visualBridge->rootNode()->visible();
+    return true;
+}
+
+std::vector<Eigen::Isometry3d> ProjectScene::selectedToolTcpPreviewPoses() const
+{
+    std::vector<Eigen::Isometry3d> poses;
+    if(!isInitialized() || m_impl->freeformPlanningViewActive || m_impl->selectedToolTcpFrameId.empty()) {
+        return poses;
+    }
+    const auto& assets = m_impl->document().attachmentAssets;
+    const auto asset = std::find_if(assets.begin(), assets.end(), [&](const auto& item) {
+        return item.id == m_impl->selectedToolTcpAssetId;
+    });
+    if(asset == assets.end()) {
+        return poses;
+    }
+    const auto& frames = asset->functionalFrames;
+    const auto frame = std::find_if(frames.begin(), frames.end(), [&](const auto& item) {
+        return item.frameType == "tcp" && item.id == m_impl->selectedToolTcpFrameId;
+    });
+    if(frame == frames.end()) {
+        return poses;
+    }
+    const bool active = frame == robot_qt_viewer::activeTcp(frames);
+    const bool frameVisible = m_impl->coordinateFrameVisible(robot_qt_viewer::tcpStateKey(asset->id, frame->id), active);
+    for(const auto& attachment : m_impl->attachmentVisualSystem.visuals()) {
+        if(!attachment.visible || !m_impl->toolAttachmentVisualAllowed(attachment) || attachment.toolAssetId != asset->id) {
+            continue;
+        }
+        if(!frameVisible || (active && !m_impl->coordinateFrameVisible("tcp:" + attachment.documentId, true))) {
+            poses.push_back(attachment.worldToolMount * ProjectRuntimeBuilder::makeTransform(frame->assetMountToFrame));
+        }
+    }
+    return poses;
+}
+
+bool ProjectScene::setActiveCollisionDetectorOnly(bool enabled)
+{
+    if(m_impl->activeCollisionDetectorOnly == enabled) return false;
+    m_impl->activeCollisionDetectorOnly = enabled;
+    m_impl->lastIncludePairCount = static_cast<std::size_t>(-1);
+    m_impl->lastContactCount = static_cast<std::size_t>(-1);
+    return true;
+}
+
+bool ProjectScene::setCoatingWorkpieceView(const std::string& objectId)
+{
+    if(m_impl->coatingWorkpieceViewObjectId == objectId) {
+        return false;
+    }
+    std::optional<Eigen::Isometry3d> frame;
+    if(!objectId.empty()) {
+        if(!m_impl->simulationRuntime) {
+            return false;
+        }
+        frame = rws_native_planning::UserFrameBinding::resolve(
+            m_impl->document(), *m_impl->simulationRuntime).world;
+    }
+    m_impl->coatingWorkpieceViewObjectId = objectId;
+    m_impl->cameraSystem.setReferenceFrame(frame);
+    m_impl->updateEnvironmentPassVisibility();
+    m_impl->applyMountFrameLinkFocusVisibility();
+    m_impl->drawEndEffectorTrace();
+    if(m_impl->trajectoryOrientationPass) {
+        m_impl->trajectoryOrientationPass->setEnabled(
+            !m_impl->workspaceHardwareHidden() && m_impl->trajectoryControlPointOrientationsVisible);
+    }
+    if(!objectId.empty()) {
+        focusCoatingObject(objectId, 0.3);
+    }
+    return true;
+}
+
+void ProjectScene::setCollisionSprayCenter(const Eigen::Vector3d& position, bool visible)
+{
+    const std::string key = "collisionSpray\nsearchCenter";
+    m_impl->debugLineOverlays.erase(key);
+    if(!visible || !position.allFinite()) return;
+    DebugLineOverlay overlay;
+    overlay.ownerId = "collisionSpray";
+    overlay.overlayId = "searchCenter";
+    for(int axis = 0; axis < 3; ++axis) {
+        Eigen::Vector3d radius = Eigen::Vector3d::Zero();
+        radius[axis] = 0.004;
+        const Eigen::Vector3d a = position - radius, b = position + radius;
+        overlay.segments.push_back({{a.x(), a.y(), a.z()}, {b.x(), b.y(), b.z()}, {0.15, 1.0, 0.3, 1.0}});
+    }
+    m_impl->debugLineOverlays[key] = std::move(overlay);
+}
+
+void ProjectScene::setCollisionSprayPreview(const std::vector<Eigen::Vector3d>& targets,
+    const std::vector<Eigen::Vector3d>& tcp, bool targetPoints, bool targetLine, bool tcpPoints, bool tcpLine)
+{
+    const auto store = [&](const std::string& name, const std::vector<Eigen::Vector3d>& positions,
+        bool visible, bool connect, const simulation_project::ColorDesc& color) {
+        const std::string key = "collisionSpray\n" + name;
+        m_impl->debugLineOverlays.erase(key);
+        if(!visible) return;
+        DebugLineOverlay overlay;
+        overlay.ownerId = "collisionSpray";
+        overlay.overlayId = name;
+        const auto add = [&](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
+            overlay.segments.push_back({{a.x(), a.y(), a.z()}, {b.x(), b.y(), b.z()}, color});
+        };
+        for(std::size_t i = 0; i < positions.size(); ++i) {
+            const auto& point = positions[i];
+            if(!point.allFinite()) continue;
+            if(connect) {
+                if(i > 0 && positions[i - 1].allFinite()) add(positions[i - 1], point);
+            } else {
+                for(int axis = 0; axis < 3; ++axis) {
+                    Eigen::Vector3d radius = Eigen::Vector3d::Zero();
+                    radius[axis] = 0.0018;
+                    add(point - radius, point + radius);
+                }
+            }
+        }
+        if(!overlay.segments.empty()) m_impl->debugLineOverlays[key] = std::move(overlay);
+    };
+    store("surfacePoints", targets, targetPoints, false, {0.15, 1.0, 0.3, 1.0});
+    store("surfaceLine", targets, targetLine, true, {1.0, 0.86, 0.12, 1.0});
+    store("tcpPoints", tcp, tcpPoints, false, {1.0, 0.22, 0.15, 1.0});
+    store("tcpLine", tcp, tcpLine, true, {0.20, 0.58, 1.0, 1.0});
+}
+
+void ProjectScene::setFreeformPlanningViewActive(bool active)
+{
+    if(m_impl->freeformPlanningViewActive == active) {
+        return;
+    }
+    m_impl->freeformPlanningViewActive = active;
+    m_impl->applyMountFrameLinkFocusVisibility();
+    m_impl->drawEndEffectorTrace();
+    if(m_impl->trajectoryOrientationPass) {
+        m_impl->trajectoryOrientationPass->setEnabled(
+            !m_impl->workspaceHardwareHidden() && m_impl->trajectoryControlPointOrientationsVisible);
+    }
+}
+
+bool ProjectScene::setSelectedToolTcp(const std::string& assetId, const std::string& frameId)
+{
+    if(m_impl->selectedToolTcpAssetId == assetId && m_impl->selectedToolTcpFrameId == frameId) {
+        return false;
+    }
+    m_impl->selectedToolTcpAssetId = assetId;
+    m_impl->selectedToolTcpFrameId = frameId;
+    return true;
+}
+
+void ProjectScene::setToolTcpPreview(const std::string& attachmentId,const simulation_project::TransformDesc& pose)
+{
+    m_impl->toolTcpPreviewAttachment=attachmentId;
+    m_impl->toolTcpPreviewPose=pose;
+}
+
+void ProjectScene::setVirtualBafflesVisible(bool visible)
+{
+    // Presentation only: retain the analytic environment, contacts and IK cache.
+    m_impl->baffleVisibilityOverridden=true;
+    m_impl->baffleVisible=visible;
+    for(const auto& item:m_impl->baffleMeshes) setCustomMeshVisible(item.second,visible);
+}
+
+std::vector<ProjectScene::CoatingTrajectoryPreviewPoint> ProjectScene::trajectoryPreviewPoints() const
+{
+    return m_impl->coatingTrajectoryPreviewVisible && !m_impl->freeformPlanningViewActive
+        ? m_impl->coatingTrajectoryPreview : std::vector<CoatingTrajectoryPreviewPoint>{};
+}
+
+bool ProjectScene::virtualBafflesVisible() const
+{
+    if(m_impl->baffleVisibilityOverridden) return m_impl->baffleVisible;
+    for(const auto& extension:m_impl->document().extensions) if(extension.key=="rws.virtual_baffles") {
+        const auto value=nlohmann::json::parse(extension.serializedPayload,nullptr,false);
+        if(value.is_object()) return value.value("visible",true);
+    }
+    return true;
+}
+
+std::vector<Eigen::Vector3d> ProjectScene::workpieceSprayHits(const std::vector<Eigen::Vector3d>& origins,
+    const std::vector<Eigen::Vector3d>& directions, const std::string& workpieceId) const
+{
+    std::vector<WorkpieceRaycaster::Triangle> triangles;
+    for(const auto& runtime : m_impl->objects) {
+        if(runtime.objectType != "workpiece" ||
+            (!workpieceId.empty() && runtime.documentId != workpieceId)) continue;
+        const auto* object=findSceneObjectDesc(m_impl->document(),runtime.documentId);
+        if(!object)continue;
+        const auto path=simulation_project::AssetResolver::resolveProjectPath(
+            ProjectRuntimeBuilder::makeAssetResolveContext(m_impl->projectBasePath,m_impl->document()),object->sourcePath);
+        const auto model=assetcore::AssetManager::instance().tryLoadModel(pathToUtf8(path),float(object->visualScale));
+        if(!model)continue;
+        for(const auto& mesh:model->subMeshes()) {
+            const auto& g=mesh.geometry;const auto count=g.indices.empty()?g.positions.size():g.indices.size();
+            for(std::size_t n=0;n+2<count;n+=3) {
+                WorkpieceRaycaster::Triangle triangle;bool valid=true;
+                for(int k=0;k<3;++k) {
+                    const auto index=g.indices.empty()?n+k:g.indices[n+k];
+                    if(index>=g.positions.size()){valid=false;break;}
+                    triangle[k]=runtime.transform*transformSurfacePoint(runtime.visualLocal,g.positions[index].cast<double>());
+                }
+                if(valid)triangles.push_back(triangle);
+            }
+        }
+    }
+    WorkpieceRaycaster raycaster(std::move(triangles));
+    std::vector<Eigen::Vector3d> hits(origins.size(),Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN()));
+    for(std::size_t i=0;i<std::min(origins.size(),directions.size());++i)raycaster.firstHit(origins[i],directions[i],hits[i]);
+    return hits;
+}
+
+bool ProjectScene::Impl::coordinateFrameVisible(const std::string& id, bool defaultVisible) const
+{
+    const auto key = "rws.frame." + id;
+    for(const auto& ext : document().extensions) {
+        if(ext.key == key) {
+            const auto state = QJsonDocument::fromJson(QByteArray::fromStdString(ext.serializedPayload)).object();
+            return !state.value("deleted").toBool(false) && state.value("visible").toBool(defaultVisible);
+        }
+    }
+    return defaultVisible;
+}
+
+bool ProjectScene::Impl::robotVisualAllowed(const std::string& robotId) const
+{
+    if(workspaceHardwareHidden()) {
+        return false;
+    }
+    const auto* desc = findRobotDesc(document(), robotId);
+    return desc == nullptr || desc->visible;
+}
+
+void ProjectScene::Impl::syncUserFrameWorkpieces(const rws_native_planning::UserFrameBinding& previous)
+{
+    if(!simulationRuntime || !previous.bound()) return;
+    const auto& doc=document();
+    for(const auto& extension:doc.extensions) if(extension.key=="rws.freeform_workpiece_placement") {
+        const auto placement=nlohmann::json::parse(extension.serializedPayload,nullptr,false);
+        if(placement.is_object() && placement.value("placement",std::string())=="planning") return;
+    }
+    const auto current=rws_native_planning::UserFrameBinding::resolve(doc,*simulationRuntime);
+    if(!current.bound() || current.world.matrix().isApprox(previous.world.matrix(),1e-12)) return;
+    const Eigen::Isometry3d delta=current.world*previous.world.inverse();
+    for(const auto& desc:doc.objects) {
+        if(!desc.objectType.empty() && desc.objectType!="workpiece") continue;
+        if(std::any_of(doc.mountedAttachments.begin(),doc.mountedAttachments.end(),
+            [&](const auto& attachment){return attachment.sourceObjectId==desc.id;})) continue;
+        auto* object=findRuntimeObject(objects,desc.id);
+        if(!object) continue;
+        const Eigen::Isometry3d world=delta*object->transform;
+        const auto p=rws_native_planning::UserFrameBinding::jsonPose(world);
+        simulation_project::TransformDesc pose;
+        pose.x=p.at("x");pose.y=p.at("y");pose.z=p.at("z");
+        pose.roll=p.at("roll");pose.pitch=p.at("pitch");pose.yaw=p.at("yaw");
+        if(simulationRuntime->setSceneObjectTransform(desc.id,pose).success) {
+            object->transform=object->simulationObject->transform;
+            ProjectRuntimeBuilder::updateSceneObjectPose(*object);
+        }
+    }
+}
+
+bool ProjectScene::Impl::toolAttachmentVisualAllowed(const RuntimeToolAttachmentVisual& attachment) const
+{
+    return !workspaceHardwareHidden() &&
+        (attachment.robotId.empty() || robotVisualAllowed(attachment.robotId));
+}
+
+void ProjectScene::Impl::updateEnvironmentPassVisibility()
+{
+    const auto& selection = environmentSelection;
+    if(planarShadowPass) {
+        planarShadowPass->setEnabled(!coatingWorkpieceView() &&
+            (selection.isModel() ? selection.hasGround : environmentSystem.hasGround()));
+    }
+    if(gridPass) {
+        gridPass->setEnabled(!coatingWorkpieceView() &&
+            (selection.isModel() ? selection.showGrid : environmentSystem.showsGrid()));
+    }
+}
+
+void ProjectScene::rebuildNativeVirtualBaffles()
+{
+    if(!m_impl->simulationRuntime)return;
+    clearCustomMeshes("rws.virtual_baffles");m_impl->baffleMeshes.clear();
+    if(!m_impl->collisionQueriesEnabled)return;
+    m_impl->nativeBaffleEnvironment.build(*m_impl->simulationRuntime);
+    using namespace smrobot::visualization;
+    for(const auto& b:m_impl->nativeBaffleEnvironment.baffles()){
+        if(!b.geometry.enabled){LOG_WARNING("rs2026") << "Virtual baffle disabled: " << b.objectId << ": " << b.geometry.diagnostic;continue;}
+        CustomMeshDesc desc;desc.ownerId="rws.virtual_baffles";desc.meshId=b.objectId;desc.name="Finite collision baffle 10000 x 10000 x 1 mm";
+        desc.visible=m_impl->baffleVisibilityOverridden ? m_impl->baffleVisible : b.visible;desc.appearance.baseColor={0.8f,0.25f,0.05f,0.28f};desc.appearance.blend=MeshBlendMode::AlphaBlend;desc.appearance.depthWrite=false;desc.appearance.cull=MeshCullMode::None;
+        desc.mesh.normalMode=MeshNormalMode::GenerateFlat;
+        // Scanline cells can collapse at contour extrema or on conversion to
+        // float. Validate each display triangle with the renderer's own rules;
+        // one degenerate triangle must not hide the entire valid baffle mesh.
+        // This presentation mesh never replaces the collision environment.
+        std::size_t skippedDisplayTriangles=0;
+        for(const auto& t:rws_native_planning::VirtualBaffleEnvironment::finiteFaceTriangles(b.geometry)){
+            MeshData triangle,normalized;triangle.normalMode=MeshNormalMode::GenerateFlat;
+            triangle.indices={0,1,2};
+            for(const auto& p:t)triangle.positions.push_back({float(p.x()),float(p.y()),float(p.z())});
+            if(!validateAndNormalizeMesh(triangle,normalized).success){++skippedDisplayTriangles;continue;}
+            for(const auto& p:triangle.positions){desc.mesh.indices.push_back(static_cast<uint32_t>(desc.mesh.positions.size()));desc.mesh.positions.push_back(p);}
+        }
+        if(skippedDisplayTriangles)LOG_WARNING("rs2026") << "Skipped non-renderable baffle display triangles: " << b.objectId << ": " << skippedDisplayTriangles;
+        if(desc.mesh.indices.empty()){LOG_WARNING("rs2026") << "Virtual baffle has no renderable display triangles: " << b.objectId;continue;}
+        const auto* object=findRuntimeObject(m_impl->objects,b.objectId);if(!object)continue;
+        for(int i=0;i<16;++i)desc.transform.columnMajor[i]=float(object->transform.matrix().data()[i]);
+        CustomMeshHandle handle;const auto result=upsertCustomMesh(desc,handle);if(result.success)m_impl->baffleMeshes[b.objectId]=handle;
+        else LOG_WARNING("rs2026") << "Virtual baffle display failed: " << result.message;
+    }
+}
+
+std::string ProjectScene::nativeVirtualBaffleStatus()
+{
+    if(m_impl->simulationRuntime){
+        auto& runtime=*m_impl->simulationRuntime;
+        for(const auto& robot:m_impl->robots){if(!robot.instance)continue;std::vector<std::string> names;std::vector<double> values;
+            const auto& state=robot.instance->getState();for(const auto& joint:robot.model.joints)if(joint.dofIndex>=0){names.push_back(joint.name);values.push_back(state.q.at(joint.dofIndex));}
+            runtime.setRobotJointValues(robot.documentId,names,values);
+            simulation_project::TransformDesc pose;const auto& t=state.baseTransform;pose.x=t.translation().x();pose.y=t.translation().y();pose.z=t.translation().z();pose.pitch=std::asin(std::clamp(-t.linear()(2,0),-1.,1.));pose.roll=std::atan2(t.linear()(2,1),t.linear()(2,2));pose.yaw=std::atan2(t.linear()(1,0),t.linear()(0,0));runtime.setRobotBaseTransform(robot.documentId,pose);
+            rws_native_planning::ModelJointCoupling::update(*robot.instance);
+        }
+        for(const auto& object:m_impl->objects){auto* target=runtime.object(object.documentId);if(target)target->transform=object.transform;
+            const auto it=m_impl->baffleMeshes.find(object.documentId);if(it!=m_impl->baffleMeshes.end()){smrobot::visualization::TransformMatrix t;for(int i=0;i<16;++i)t.columnMajor[i]=float(object.transform.matrix().data()[i]);setCustomMeshTransform(it->second,t);}}
+        runtime.updateAttachmentTransforms();m_impl->baffleFailure.clear();
+        // World-origin selection changes when the workpiece moves, including
+        // user-frame and visual previews. Rebuild display and collision together.
+        if(m_impl->nativeBaffleEnvironment.needsRebuild(runtime))rebuildNativeVirtualBaffles();
+        m_impl->nativeBaffleEnvironment.validState(runtime,0,m_impl->baffleFailure,&m_impl->baffleContacts);
+    }
+    auto status=m_impl->nativeBaffleEnvironment.status();status["contacts"]=nlohmann::json::array();
+    status["display_visible"]=virtualBafflesVisible();
+    if(m_impl->baffleVisibilityOverridden && status.contains("objects"))
+        for(auto& object:status["objects"]) object["visible"]=m_impl->baffleVisible;
+    if(m_impl->collisionQueriesEnabled)for(const auto& hit:m_impl->baffleContacts)status["contacts"].push_back({{"object_id",hit.objectId},{"robot_id",hit.robotId},{"link",hit.link},{"attachment_id",hit.attachmentId}});
+    status["module_enabled"]=m_impl->collisionQueriesEnabled;status["in_collision"]=m_impl->collisionQueriesEnabled && !m_impl->baffleFailure.empty();status["state_diagnostic"]=m_impl->baffleFailure;return status.dump();
+}
+
+void ProjectScene::setNativePlanningPresentation(bool active)
+{
+    if(m_impl->nativePlanningPresentation == active) return;
+    m_impl->nativePlanningPresentation = active;
+    m_impl->baffleContacts.clear();
+    rebuildVirtualBaffles();
 }

@@ -24,6 +24,7 @@ namespace robot_qt_viewer
         // Freeform output is model-local (already scaled to meters). Motion
         // planning and optimized output use world TCP poses in meters.
         bool worldCoordinates{ false };
+        bool previewSegmentsConnected{ false };
         QString producer{ QStringLiteral("Freeform") };
 
         bool hasModel() const { return !modelObjectId.isEmpty() && !modelPath.isEmpty(); }

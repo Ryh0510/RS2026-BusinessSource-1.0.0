@@ -29,6 +29,21 @@ target_link_libraries ( ${TARGET_NAME}
         ${${PACKAGE_NAME}${TARGET_NAME}_RequiredLibsPrivate}
 )
 
+# The face-limit guard uses the CGAL 5.5.2 split sequence. CGAL is a
+# build-only dependency here, while the static library exports OpenMP.
+set(CGAL_DISABLE_GMP ON)
+find_package(CGAL 5.5.2 EXACT CONFIG REQUIRED
+    HINTS "${SMROBOT_CGAL_ROOT}" "${PROJECT_SOURCE_DIR}/../prebuild/CGAL-5.5.2")
+find_package(OpenMP REQUIRED COMPONENTS CXX)
+target_link_libraries(${TARGET_NAME} PRIVATE $<BUILD_INTERFACE:CGAL::CGAL> OpenMP::OpenMP_CXX)
+set(${TARGET_NAME}_INSTALL_PUBLIC_DEPENDENCIES
+    ${${PACKAGE_NAME}${TARGET_NAME}_RequiredLibsPublic}
+    OpenMP::OpenMP_CXX)
+target_compile_features(${TARGET_NAME} PUBLIC cxx_std_17)
+if(MSVC)
+    set_source_files_properties(src/SprayFootprintRemesher.cpp PROPERTIES COMPILE_OPTIONS /bigobj)
+endif()
+
 set_target_properties( ${TARGET_NAME} PROPERTIES
     FOLDER ${PACKAGE_NAME}
     DEBUG_POSTFIX _shared_${CMAKE_DEBUG_POSTFIX}
@@ -36,9 +51,11 @@ set_target_properties( ${TARGET_NAME} PROPERTIES
 )
 
 if(BuildTests)
-    rs2026_add_test_unit(regression/AlgorithmReproductionTest)
     rs2026_add_test_unit(regression/DemoThicknessPredictionTest)
+    rs2026_add_test_unit(regression/AlgorithmReproductionTest)
+    rs2026_add_test_unit(regression/OptimalTrackSpacingTest)
     rs2026_add_test_unit(regression/RotationalSurfaceFitterTest)
+    rs2026_add_test_unit(regression/SprayFootprintRemesherTest)
 endif()
 
 if( ExportPacakge${PACKAGE_NAME}_${TARGET_NAME} )

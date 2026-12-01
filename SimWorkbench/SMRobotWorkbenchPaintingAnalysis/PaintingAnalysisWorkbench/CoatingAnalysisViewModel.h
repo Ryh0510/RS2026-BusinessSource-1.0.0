@@ -5,6 +5,7 @@
 #include <SprayThicknessPrediction/ThicknessPrediction.h>
 
 #include <QHash>
+#include <QPair>
 #include <QString>
 #include <QVector>
 
@@ -20,6 +21,8 @@ namespace robot_qt_viewer
     {
         QVector<CoatingAnalysisWorkpieceItem> workpieces;
         QString selectedWorkpieceId;
+        QVector<QPair<QString, QString>> projectTrajectories;
+        QString projectTrajectoryId;
         QString modelName = QStringLiteral("No model loaded");
         QString modelPath;
         QString modelDetails;
@@ -30,6 +33,9 @@ namespace robot_qt_viewer
         bool hasModel = false;
         bool hasTrajectory = false;
         bool hasResult = false;
+        bool footprintRemeshRunning = false;
+        QString footprintRemeshStatus;
+        QString footprintRemeshSummary;
         bool predictionRunning = false;
         bool localMode = false;
         bool axisymmetricProfileMode = false;
@@ -66,6 +72,7 @@ namespace robot_qt_viewer
         bool canCheckReference = false;
         QString referenceStatus = QStringLiteral("Reference: not set");
         CoatingAnalysisMode mode{ CoatingAnalysisMode::Prediction };
+        bool workpieceView = false;
         bool simulationActive = false;
         bool simulationRunning = false;
         bool canRunSimulation = false;
@@ -75,6 +82,11 @@ namespace robot_qt_viewer
         bool canRunReproduction = false;
         bool canExportReproduction = false;
         QString reproductionDetails;
+        bool canRunSpeedOptimization = false;
+        bool canRestoreOriginalSpeeds = false;
+        bool canExportSpeedOptimization = false;
+        int detectedSprayPassCount = 0;
+        QString speedOptimizationDetails;
     };
 
     struct CoatingAnalysisInfoView
@@ -108,12 +120,16 @@ namespace robot_qt_viewer
         bool showModel = true;
         bool showTrajectory = true;
         bool showSprayPoints = true;
+        bool hasTcpPoints = false;
+        bool showTcpPoints = true;
         bool showThickness = false;
         bool thicknessPickEnabled = false;
     };
 
     struct CoatingAnalysisTreeView
     {
+        QVector<QPair<QString, QString>> projectTrajectories;
+        QString projectTrajectoryId;
         QString trajectoryName;
         CoatingAnalysisTrajectoryInfo trajectoryInfo;
         QVector<CoatingAnalysisWorkpieceItem> workpieces;

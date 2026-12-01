@@ -22,12 +22,17 @@ namespace robot_qt_viewer
         m_showModel = new QCheckBox(QStringLiteral("Model"), this);
         m_showTrajectory = new QCheckBox(QStringLiteral("Trajectory"), this);
         m_showSprayPoints = new QCheckBox(QStringLiteral("Spray Points"), this);
+        m_showSprayPoints->setObjectName(QStringLiteral("coatingShowSprayPoints"));
+        m_showTrajectory->setObjectName(QStringLiteral("coatingShowTrajectory"));
+        m_showTcpPoints = new QCheckBox(QStringLiteral("TCP Path and Points"), this);
+        m_showTcpPoints->setObjectName(QStringLiteral("coatingShowTcpPoints"));
         m_showThickness = new QCheckBox(QStringLiteral("Thickness Cloud"), this);
         m_thicknessPick = new QCheckBox(QStringLiteral("Thickness Pick"), this);
 
         layout->addWidget(m_showModel);
         layout->addWidget(m_showTrajectory);
         layout->addWidget(m_showSprayPoints);
+        layout->addWidget(m_showTcpPoints);
         layout->addWidget(m_showThickness);
         layout->addWidget(m_thicknessPick);
         layout->addStretch(1);
@@ -37,6 +42,8 @@ namespace robot_qt_viewer
             this, &CoatingAnalysisVisibilityBar::showTrajectoryChanged);
         connect(m_showSprayPoints, &QCheckBox::toggled,
             this, &CoatingAnalysisVisibilityBar::showSprayPointsChanged);
+        connect(m_showTcpPoints, &QCheckBox::toggled,
+            this, &CoatingAnalysisVisibilityBar::showTcpPointsChanged);
         connect(m_showThickness, &QCheckBox::toggled,
             this, &CoatingAnalysisVisibilityBar::showThicknessChanged);
         connect(m_thicknessPick, &QCheckBox::toggled,
@@ -62,17 +69,21 @@ namespace robot_qt_viewer
         m_showModel->setEnabled(view.hasModel);
         m_showTrajectory->setEnabled(view.hasTrajectory);
         m_showSprayPoints->setEnabled(view.hasTrajectory);
+        m_showTcpPoints->setVisible(view.hasTcpPoints);
+        m_showTcpPoints->setEnabled(view.hasTrajectory);
         m_showThickness->setEnabled(view.hasThickness);
         m_thicknessPick->setEnabled(view.hasThickness && view.showThickness);
         {
             const QSignalBlocker modelBlocker(m_showModel);
             const QSignalBlocker trajectoryBlocker(m_showTrajectory);
             const QSignalBlocker sprayBlocker(m_showSprayPoints);
+            const QSignalBlocker tcpBlocker(m_showTcpPoints);
             const QSignalBlocker thicknessBlocker(m_showThickness);
             const QSignalBlocker pickBlocker(m_thicknessPick);
             m_showModel->setChecked(view.showModel);
             m_showTrajectory->setChecked(view.showTrajectory);
             m_showSprayPoints->setChecked(view.showSprayPoints);
+            m_showTcpPoints->setChecked(view.showTcpPoints);
             m_showThickness->setChecked(view.showThickness);
             m_thicknessPick->setChecked(view.thicknessPickEnabled);
         }

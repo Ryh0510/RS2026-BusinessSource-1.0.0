@@ -26,6 +26,8 @@ set( ${PACKAGE_NAME}_ExportComponents
 
 set( ExcludeTargets 
     RobotViewerCore
+    RobotProgramServices
+    RoboguideCapture
     RobotGlfwViewer
     diagnostics
     docs

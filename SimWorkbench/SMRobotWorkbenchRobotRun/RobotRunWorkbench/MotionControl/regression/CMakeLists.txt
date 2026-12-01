@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.20)
+foreach(name_ ProgramDemoTrajectory InterpolationMode PlacementSearchUi RobotRunPanelLayoutUi)
+    set(test_ RwsNative${name_}Test)
+    add_executable(${test_} ${name_}Test.cpp)
+    target_link_libraries(${test_} PRIVATE RobotRunMotionControl SMRobotMotionPlanning::ProjectMotionPlanning)
+    target_include_directories(${test_} PRIVATE
+        "${PROJECT_SOURCE_DIR}/SMRobotApps/RobotViewerCore" "${CMAKE_CURRENT_SOURCE_DIR}/../../CollisionOptimization")
+    target_compile_features(${test_} PRIVATE cxx_std_17)
+    if(MSVC)
+        target_compile_options(${test_} PRIVATE /utf-8 /bigobj)
+    endif()
+    if(TARGET Qt5::QOffscreenIntegrationPlugin)
+        add_custom_command(TARGET ${test_} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${test_}>/platforms"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:Qt5::QOffscreenIntegrationPlugin>"
+                "$<TARGET_FILE_DIR:${test_}>/platforms")
+    endif()
+    copy_runtime_dlls(${test_})
+    deploy_qt(${test_})
+    add_test(NAME ${test_} COMMAND ${test_})
+    set_tests_properties(${test_} PROPERTIES TIMEOUT 120 WORKING_DIRECTORY $<TARGET_FILE_DIR:${test_}>)
+    if(name_ MATCHES "Ui$")
+        set_tests_properties(${test_} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endif()
+endforeach()

@@ -34,7 +34,8 @@ namespace robot_qt_viewer
         WorkbenchTransitionCommitted,
         ViewportPreviewChanged,
         OperationStatusChanged,
-        StatusMessageRequested
+        StatusMessageRequested,
+        ProjectViewChanged
     };
 
     struct RobotQtViewerSelectionPayload
@@ -190,6 +191,8 @@ namespace robot_qt_viewer
             return QStringLiteral("ProjectSaved");
         case RobotQtViewerEventKind::ProjectDocumentChanged:
             return QStringLiteral("ProjectDocumentChanged");
+        case RobotQtViewerEventKind::ProjectViewChanged:
+            return QStringLiteral("ProjectViewChanged");
         case RobotQtViewerEventKind::ProjectDirtyChanged:
             return QStringLiteral("ProjectDirtyChanged");
         case RobotQtViewerEventKind::SelectionChanged:
@@ -230,6 +233,7 @@ namespace robot_qt_viewer
             RobotQtViewerEventKind::ProjectOpened,
             RobotQtViewerEventKind::ProjectSaved,
             RobotQtViewerEventKind::ProjectDocumentChanged,
+            RobotQtViewerEventKind::ProjectViewChanged,
             RobotQtViewerEventKind::ProjectDirtyChanged,
             RobotQtViewerEventKind::SelectionChanged,
             RobotQtViewerEventKind::ViewportReloadRequested,

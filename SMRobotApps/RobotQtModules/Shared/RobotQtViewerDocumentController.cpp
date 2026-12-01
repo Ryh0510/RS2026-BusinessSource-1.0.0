@@ -1,9 +1,14 @@
+#include "MountedToolConversion.h"
+#include <SimulationProject/ProjectValidation.h>
 #include "RobotQtViewerDocumentController.h"
 
 #include <SimulationProject/ProjectAttachmentCommands.h>
 #include <SimulationProject/ProjectDocumentService.h>
 
 #include <exception>
+#include <algorithm>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <utility>
 
 namespace
@@ -81,6 +86,12 @@ namespace robot_qt_viewer
 
     void RobotQtViewerDocumentController::publishProjectOpened(const QString& sourceId)
     {
+        auto normalized = m_session.document();
+        if(consumeMountedToolSources(normalized) && simulation_project::validateProjectDocument(normalized)) {
+            m_session.document() = std::move(normalized);
+            m_session.markDirty();
+        }
+
         const simulation_project::ProjectChangeOrigin origin = m_session.isDirty()
             ? simulation_project::ProjectChangeOrigin::LoadMigration
             : simulation_project::ProjectChangeOrigin::Load;
@@ -116,7 +127,8 @@ namespace robot_qt_viewer
     ProjectMutationResult RobotQtViewerDocumentController::mutateProject(
         const QString& sourceId,
         ProjectDirtyPolicy dirtyPolicy,
-        const ProjectMutation& mutation)
+        const ProjectMutation& mutation,
+        simulation_project::ProjectChangeDomain domain)
     {
         ProjectMutationResult result;
         if(!mutation) {
@@ -147,7 +159,7 @@ namespace robot_qt_viewer
         request.candidate = std::move(candidate);
         request.origin = changeOrigin(dirtyPolicy);
         request.dirtyEffect = dirtyEffect(dirtyPolicy);
-        request.domains = {simulation_project::ProjectChangeDomain::Document};
+        request.domains = {domain};
         request.changed = changed;
         const simulation_project::ProjectTransactionResult transaction =
             m_transactions->execute(std::move(request));
@@ -155,6 +167,41 @@ namespace robot_qt_viewer
         if(result.success && result.changed) {
             publishCommittedChange(sourceId, result.projectChange);
         }
+        return result;
+    }
+
+    ProjectMutationResult RobotQtViewerDocumentController::appendRunTrajectory(const QString& sourceId,
+        simulation_project::ProjectRevision expectedRevision,
+        const simulation_project::ProjectExtensionDesc& extension, bool selectForCoating)
+    {
+        simulation_project::ProjectTransactionRequest request;
+        request.candidate = m_transactions->snapshot();
+        auto& extensions = request.candidate.extensions;
+        if(extension.key.rfind("rws.trajectory.", 0) != 0 || extension.serializedPayload.empty() ||
+            std::any_of(extensions.begin(), extensions.end(), [&](const auto& item) { return item.key == extension.key; })) {
+            ProjectMutationResult result;
+            result.message = QStringLiteral("Invalid or duplicate trajectory record.");
+            return result;
+        }
+        extensions.push_back(extension);
+        request.affectedIds = {extension.key};
+        if(selectForCoating) {
+            const auto id = QString::fromStdString(extension.key.substr(sizeof("rws.trajectory.") - 1));
+            simulation_project::ProjectExtensionDesc selection{"rws.coating_trajectory", 1,
+                QJsonDocument(QJsonObject{{"id", id}, {"source", "collision"}}).toJson(QJsonDocument::Compact).toStdString()};
+            auto existing = std::find_if(extensions.begin(), extensions.end(),
+                [&](const auto& item) { return item.key == selection.key; });
+            request.affectedIds.push_back(selection.key);
+            if(existing == extensions.end()) extensions.push_back(std::move(selection));
+            else *existing = std::move(selection);
+        }
+        request.enforceExpectedRevision = true;
+        request.expectedRevision = expectedRevision;
+        request.origin = simulation_project::ProjectChangeOrigin::UserEdit;
+        request.dirtyEffect = simulation_project::ProjectDirtyEffect::MarkDirty;
+        request.domains = {simulation_project::ProjectChangeDomain::Document};
+        const auto result = makeMutationResult(m_transactions->execute(std::move(request)));
+        if(result.success && result.changed) publishCommittedChange(sourceId, result.projectChange);
         return result;
     }
 
@@ -170,6 +217,16 @@ namespace robot_qt_viewer
             result.transaction.message = QString::fromStdString(result.command.message);
             return result;
         }
+        if(request.boundEntity.kind == simulation_project::ProjectEntityKind::SceneObject &&
+            (request.assetType == "tool" || request.assetType == "workpiece")) {
+            for(auto& object : candidate.objects)
+                if(object.id == request.boundEntity.id) object.objectType = request.assetType;
+        }
+        if(request.sourcePolicy == simulation_project::SourceEntityPolicy::HideAndDisableCollision) {
+            reuseDetachedToolAsset(candidate, request.boundEntity.id, result.command);
+            consumeMountedToolSources(candidate);
+        }
+
 
         if(request.boundEntity.kind == simulation_project::ProjectEntityKind::SceneObject &&
             (request.assetType == "tool" || request.assetType == "workpiece")) {
@@ -337,8 +394,10 @@ namespace robot_qt_viewer
         const QString& sourceId,
         const simulation_project::ProjectChangeSet& changes)
     {
+        const bool viewOnly = changes.domains.size() == 1 &&
+            changes.domains.front() == simulation_project::ProjectChangeDomain::View;
         m_eventHub.publish(makeEvent(
-            RobotQtViewerEventKind::ProjectDocumentChanged,
+            viewOnly ? RobotQtViewerEventKind::ProjectViewChanged : RobotQtViewerEventKind::ProjectDocumentChanged,
             sourceId,
             &changes));
         if(changes.dirtyBefore != changes.dirtyAfter) {

@@ -335,3 +335,48 @@ rs2026_catalog_entry(
     PACKAGE SMRobotWorkbenchPaintingAnalysis COMPONENT PaintingAnalysisWorkbench
     CATEGORY Regression STATUS candidate ORIGIN ai COST normal
     CONTRACT_FILE "SimWorkbench/SMRobotWorkbenchPaintingAnalysis/TrajectoryOptimizationWorkbench/tests/contract.md")
+
+rs2026_catalog_entry(
+    PATH "SMRobotSpray/SprayThicknessPrediction/regression/OptimalTrackSpacingTest"
+    PACKAGE SMRobotSpray COMPONENT SprayThicknessPrediction
+    CATEGORY Regression STATUS unreviewed ORIGIN unknown COST normal)
+
+rs2026_catalog_entry(
+    PATH "SMRobotSpray/SprayThicknessPrediction/regression/SprayFootprintRemesherTest"
+    PACKAGE SMRobotSpray COMPONENT SprayThicknessPrediction
+    CATEGORY Regression STATUS unreviewed ORIGIN unknown COST normal)
+
+rs2026_catalog_entry(
+    PATH "SMRobotSpray/SprayTrajectoryOptimization/regression/PassSpeedOptimizationTest"
+    PACKAGE SMRobotSpray COMPONENT SprayTrajectoryOptimization
+    CATEGORY Regression STATUS unreviewed ORIGIN unknown COST normal)
+
+rs2026_catalog_entry(
+    PATH "SMRobotSpray/SprayThicknessPredictionOpenGL/regression/FanucKinematicsTest"
+    PACKAGE SMRobotSpray COMPONENT SprayThicknessPredictionOpenGL
+    CATEGORY Regression STATUS unreviewed ORIGIN unknown COST normal)
+
+rs2026_catalog_entry(
+    PATH "SMRobotMotionPlanning/NativePlanning/regression"
+    PACKAGE SMRobotMotionPlanning COMPONENT ProjectMotionPlanning
+    CATEGORY Regression STATUS unreviewed ORIGIN unknown COST normal)
+
+rs2026_catalog_entry(
+    PATH "SimWorkbench/SMRobotWorkbenchRobotRun/RobotRunWorkbench/MotionControl/regression"
+    PACKAGE SMRobotWorkbenchRobotRun COMPONENT RobotRunWorkbench
+    CATEGORY Regression STATUS unreviewed ORIGIN unknown COST normal)
+
+rs2026_catalog_entry(
+    PATH "SimWorkbench/SMRobotWorkbenchPaintingAnalysis/PaintingAnalysisWorkbench/regression/PaintingAnalysisTrajectoryImportTest"
+    PACKAGE SMRobotWorkbenchPaintingAnalysis COMPONENT PaintingAnalysisWorkbench
+    CATEGORY Regression STATUS unreviewed ORIGIN unknown COST normal)
+
+rs2026_catalog_entry(
+    PATH "SimWorkbench/SMRobotWorkbenchCommon/CollisionRuntimeResultsView/regression/RoboguideCapturePreviewTest"
+    PACKAGE SMRobotWorkbenchCommon COMPONENT CollisionRuntimeResultsView
+    CATEGORY Regression STATUS unreviewed ORIGIN unknown COST normal)
+
+rs2026_catalog_entry(
+    PATH "SMRobotSpray/SprayFreeformTrajPlan/SlicingTrajPlan/regression/SignedForwardAxisTest"
+    PACKAGE SMRobotSpray COMPONENT SprayFreeformTrajPlan
+    CATEGORY Regression STATUS unreviewed ORIGIN unknown COST normal)

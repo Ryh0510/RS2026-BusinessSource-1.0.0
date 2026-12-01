@@ -1,3 +1,4 @@
+#include <NativePlanning/MotionPlanningCore/ModelJointCoupling.h>
 #include "ProjectRuntimeBuilder.h"
 
 #include <AssetCore/AssetManager.h>
@@ -1033,7 +1034,7 @@ void ProjectRuntimeBuilder::applyInitialJoints(
 void ProjectRuntimeBuilder::updateRobotPose(RuntimeRobot& runtime)
 {
     runtime.instance->setBaseTransform(runtime.baseTransform);
-    runtime.instance->update();
+    rws_native_planning::ModelJointCoupling::update(*runtime.instance);
     runtime.visualBridge->sync();
     syncCollisionInstance(runtime);
 }

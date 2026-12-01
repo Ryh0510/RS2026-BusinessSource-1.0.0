@@ -1,5 +1,18 @@
 #include "CoatingAnalysisModuleController.h"
+
+#include <SprayThicknessPrediction/SprayFootprintRemesher.h>
+#include <QTimer>
+#include <atomic>
+#include <mutex>
+#include <thread>
+#include "CoatingProjectTrajectory.h"
+#include "CoatingSpeedExport.h"
+#include <NativePlanning/ProjectMotionPlanning/CollisionOptimizationService.h>
+#include "FreeformWorkpiecePlacement.h"
+#include <QJsonArray>
+#include <QJsonDocument>
 #include "PlanningDataSource.h"
+#include "UserCoordinateFrame.h"
 
 #include "CoatingAnalysisInfoPanel.h"
 #include "CoatingAnalysisPanel.h"
@@ -37,9 +50,11 @@
 #include <QFileDialog>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
 #include <QMenu>
 #include <QSettings>
 #include <QTextStream>
+#include <QUuid>
 
 #include <Eigen/Geometry>
 
@@ -80,6 +95,12 @@ namespace
             [](const spraythickness::ThicknessSampleResult& result) {
                 return std::abs(result.thickness) > kValidationActiveThicknessMeters;
             }));
+    }
+
+    Eigen::Vector3d tcpPositionFromSprayPoint(
+        const Eigen::Isometry3d& sprayPointPose, const Eigen::Vector3d& localOffset)
+    {
+        return sprayPointPose.translation() + sprayPointPose.linear() * localOffset;
     }
 
     std::size_t countActiveSprayIntervals(
@@ -441,6 +462,47 @@ namespace robot_qt_viewer
         QString details;
     };
 
+    struct CoatingAnalysisModuleController::FootprintRemeshResult
+    {
+        QString objectId;
+        QString modelId;
+        std::string objectSourcePath;
+        double visualScale = 1.0;
+        Eigen::Isometry3d worldFromModel = Eigen::Isometry3d::Identity();
+        std::uint64_t fingerprint = 0;
+        spraythickness::SprayFootprintRemeshOptions options;
+        spraythickness::SprayFootprintRemeshReport report;
+        PaintingAnalysisMeshData mesh;
+        CoatingAnalysisModelInfo modelInfo;
+
+        bool matches(const simulation_project::SceneObjectDesc* object) const
+        {
+            return object && object->objectType == "workpiece"
+                && objectId == QString::fromStdString(object->id)
+                && objectSourcePath == object->sourcePath && visualScale == object->visualScale
+                && worldFromModel.matrix() == makeTransform(object->transform).matrix();
+        }
+    };
+
+    struct CoatingAnalysisModuleController::FootprintRemeshJob
+    {
+        std::thread worker;
+        std::atomic<bool> cancel{false};
+        std::atomic<bool> done{false};
+        std::mutex progressMutex;
+        QString progress;
+        QString error;
+        std::shared_ptr<const FootprintRemeshResult> result;
+        std::optional<bool> optimizeAfter;
+        bool cacheHit = false;
+
+        ~FootprintRemeshJob()
+        {
+            cancel = true;
+            if(worker.joinable()) { worker.join(); }
+        }
+    };
+
     CoatingAnalysisModuleController::CoatingAnalysisModuleController(
         CoatingAnalysisPanel& panel,
         CoatingAnalysisTreePanel& treePanel,
@@ -467,6 +529,24 @@ namespace robot_qt_viewer
             this, &CoatingAnalysisModuleController::selectModelFileFromDialog);
         connect(&m_panel, &CoatingAnalysisPanel::selectTrajectoryFileRequested,
             this, &CoatingAnalysisModuleController::selectTrajectoryFileFromDialog);
+        const auto enableProjectTrajectory = [this](const QString& id) {
+            QString error;
+            if(!enableCoatingTrajectory(m_context.documentController(), id, error)) {
+                m_status = error;
+                refreshViewModel();
+                emit statusMessageRequested(error, 5000);
+            }
+        };
+        connect(&m_panel, &CoatingAnalysisPanel::projectTrajectorySelected, this, enableProjectTrajectory);
+        connect(&m_treePanel, &CoatingAnalysisTreePanel::projectTrajectoryEnabled, this, enableProjectTrajectory);
+        m_footprintTimer = new QTimer(this);
+        m_footprintTimer->setInterval(100);
+        connect(m_footprintTimer, &QTimer::timeout, this, &CoatingAnalysisModuleController::pollFootprintRemesh);
+        connect(&m_panel, &CoatingAnalysisPanel::footprintRemeshRequested,
+            this, [this] { startFootprintRemesh(); });
+        connect(&m_panel, &CoatingAnalysisPanel::footprintRemeshCancelRequested, this, [this] {
+            if(m_footprintJob) { m_footprintJob->cancel = true; }
+        });
         connect(&m_panel, &CoatingAnalysisPanel::predictionRequested,
             this, &CoatingAnalysisModuleController::predictThickness);
         connect(&m_panel, &CoatingAnalysisPanel::cancelPredictionRequested,
@@ -596,12 +676,12 @@ namespace robot_qt_viewer
                 refreshViewModel();
                 publishStateChanged();
             });
-        connect(&m_panel, &CoatingAnalysisPanel::depositionDirectionsChanged,
+        connect(&m_panel, &CoatingAnalysisPanel::depositionGeometryChanged,
             this, [this]() {
                 if(anyPredictionRunning()) {
                     return;
                 }
-                if(m_session.hasResult) {
+                if(m_session.hasResult || m_session.hasReproductionResult) {
                     if(IRobotQtViewerVisualizationViewportPort* services =
                             m_context.visualizationViewport()) {
                         services->setSurfaceScalarProbeEnabled(false, QString());
@@ -612,8 +692,14 @@ namespace robot_qt_viewer
                     m_hasCurrentThickness = false;
                     emit thicknessToolTipRequested(QString(), QPoint(), false);
                 }
+                if(usesPredictionGeometryMode() && !m_session.waypoints.empty()) {
+                    rebuildTrajectoryTiming(m_session.trajectoryInfo.warningCount);
+                }
+                if(m_active) {
+                    submitTrajectoryPreview();
+                }
                 m_status = QStringLiteral(
-                    "Deposition directions changed. Run prediction to apply them.");
+                    "Spray settings changed. Run prediction to apply them.");
                 if(m_hasLocalPreview && m_panel.periodicLocalPredictionEnabled()) {
                     previewLocalInputs();
                     return;
@@ -621,8 +707,13 @@ namespace robot_qt_viewer
                 refreshViewModel();
                 publishStateChanged();
             });
+        connect(&m_panel, &CoatingAnalysisPanel::workpieceViewToggled,
+            this, [this](bool enabled) {
+                m_workpieceViewRequested = enabled;
+                refreshViewModel();
+            });
         connect(&m_panel, &CoatingAnalysisPanel::workpieceChanged,
-            this, &CoatingAnalysisModuleController::selectWorkpiece);
+            this, &CoatingAnalysisModuleController::selectWorkpieceModel);
         connect(&m_panel, &CoatingAnalysisPanel::rotationSurfacePickRequested,
             this, [this]() {
                 if(IRobotQtViewerVisualizationViewportPort* services = m_context.visualizationViewport()) {
@@ -675,13 +766,25 @@ namespace robot_qt_viewer
             this, &CoatingAnalysisModuleController::cancelAlgorithmReproduction);
         connect(&m_panel, &CoatingAnalysisPanel::reproductionExportRequested,
             this, &CoatingAnalysisModuleController::exportAlgorithmReproduction);
+        connect(&m_panel, &CoatingAnalysisPanel::enterSpeedOptimizationRequested,
+            this, &CoatingAnalysisModuleController::enterSpeedOptimization);
+        connect(&m_panel, &CoatingAnalysisPanel::exitSpeedOptimizationRequested,
+            this, &CoatingAnalysisModuleController::exitSpeedOptimization);
+        connect(&m_panel, &CoatingAnalysisPanel::speedOptimizationRequested,
+            this, &CoatingAnalysisModuleController::runSpeedOptimization);
+        connect(&m_panel, &CoatingAnalysisPanel::restoreOriginalSpeedsRequested,
+            this, &CoatingAnalysisModuleController::restoreOriginalTrajectorySpeeds);
+        connect(&m_panel, &CoatingAnalysisPanel::exportSpeedOptimizationRequested,
+            this, &CoatingAnalysisModuleController::exportSpeedOptimizationResult);
 
         connect(&m_treePanel, &CoatingAnalysisTreePanel::waypointInfoRequested,
             this, &CoatingAnalysisModuleController::handleWaypointInfoRequested);
         connect(&m_treePanel, &CoatingAnalysisTreePanel::modelVisibilityToggleRequested,
             this, &CoatingAnalysisModuleController::handleModelVisibilityToggleRequested);
         connect(&m_treePanel, &CoatingAnalysisTreePanel::modelSetAsWorkpiece,
-            this, &CoatingAnalysisModuleController::handleModelSetAsWorkpiece);
+            this, &CoatingAnalysisModuleController::selectWorkpieceModel);
+        connect(&m_treePanel, &CoatingAnalysisTreePanel::modelExportRequested,
+            this, &CoatingAnalysisModuleController::exportWorkpieceModel);
         connect(&m_treePanel, &CoatingAnalysisTreePanel::thicknessClearRequested,
             this, &CoatingAnalysisModuleController::handleThicknessClearRequested);
 
@@ -691,6 +794,8 @@ namespace robot_qt_viewer
             this, &CoatingAnalysisModuleController::setShowTrajectory);
         connect(&m_visibilityBar, &CoatingAnalysisVisibilityBar::showSprayPointsChanged,
             this, &CoatingAnalysisModuleController::setShowSprayPoints);
+        connect(&m_visibilityBar, &CoatingAnalysisVisibilityBar::showTcpPointsChanged,
+            this, &CoatingAnalysisModuleController::setShowTcpPoints);
         connect(&m_visibilityBar, &CoatingAnalysisVisibilityBar::showThicknessChanged,
             this, &CoatingAnalysisModuleController::setShowThickness);
         connect(&m_visibilityBar, &CoatingAnalysisVisibilityBar::thicknessPickChanged,
@@ -706,6 +811,12 @@ namespace robot_qt_viewer
             this, [this](bool running) {
                 if(IRobotQtViewerVisualizationViewportPort* services = m_context.visualizationViewport()) {
                     services->setGpuPredictionBusy(running);
+                }
+                if(!running && m_projectTrajectoryUpdatePending) {
+                    QMetaObject::invokeMethod(this, [this]{
+                        synchronizeProjectTrajectory(m_projectTrajectoryUpdatePending);
+                        refreshViewModel();
+                    }, Qt::QueuedConnection);
                 }
                 refreshViewModel();
             });
@@ -1129,6 +1240,7 @@ namespace robot_qt_viewer
 
     void CoatingAnalysisModuleController::synchronizePlanningData(const PlanningDataSnapshot& snapshot)
     {
+        if(!m_loadedProjectTrajectoryId.isEmpty()) return;
         if(!snapshot.hasModel()) {
             if(m_hasSharedPlanningInput) clearSession();
             return;
@@ -1141,21 +1253,24 @@ namespace robot_qt_viewer
             emit statusMessageRequested(error,6000);
             return;
         }
-        double previous = -1.0;
-        for(const auto& segment : world.trajectory.segments) for(const auto& point : segment.points) {
-            if(!point.tcpPose.matrix().allFinite() || !std::isfinite(point.time) || point.time < previous) {
-                m_status = QStringLiteral("共享轨迹包含无效位姿或时间，保留当前分析输入。");
-                refreshViewModel();
-                emit statusMessageRequested(m_status,6000);
-                return;
+        for(const auto& segment : world.trajectory.segments) {
+            for(const auto& point : segment.points) {
+                if(!point.tcpPose.matrix().allFinite()) {
+                    m_status = QStringLiteral("共享轨迹包含无效位姿，保留当前分析输入。");
+                    refreshViewModel();
+                    emit statusMessageRequested(m_status,6000);
+                    return;
+                }
             }
-            previous = point.time;
         }
-        synchronizePlanningData(world.modelObjectId,world.trajectory);
-        m_hasSharedPlanningInput = true;
         m_panel.setSourceAxes(world.sprayAxis,world.feedAxis);
+        synchronizePlanningData(world.modelObjectId,world.trajectory);
+        auto frame = userCoordinateFrame(m_context.document());
+        if(auto* viewport = m_context.motionPlanningViewport()) viewport->userCoordinateFrame(frame);
+        m_session.trajectoryFileFromWorld = coordinateTransform(frame).inverse();
+        m_hasSharedPlanningInput = true;
         m_status = world.hasTrajectory()
-            ? QStringLiteral("已接收 %1 轨迹：%2 点；工件、姿态、执行时间和喷涂段已同步，可直接进行涂层分析。")
+            ? QStringLiteral("已接收 %1 轨迹（%2 点），已按 TCP 路径和速度重算时间。")
                 .arg(world.producer).arg(m_session.waypoints.size())
             : QStringLiteral("已同步曲面工件，等待生成轨迹。");
         refreshViewModel();
@@ -1163,28 +1278,22 @@ namespace robot_qt_viewer
     }
 
     void CoatingAnalysisModuleController::synchronizePlanningData(
-        const QString& objectId, const spraytrajectory::SprayTrajectory& trajectory)
+        const QString& objectId, const spraytrajectory::SprayTrajectory& trajectory,
+        std::vector<std::optional<Eigen::Vector3d>> surfaceTargets)
     {
+        const auto mode = m_mode;
         clearSession();
+        if(mode == CoatingAnalysisMode::SpeedOptimization) m_mode = mode;
         if(objectId.isEmpty()) return;
         m_session.objectId = objectId;
+        m_session.useRefinedMesh = static_cast<bool>(refinedWorkpiece(objectId));
         updateSelectedModelInfo();
+        restoreFootprintDisplay();
         m_session.trajectory = trajectory;
-        // Freeform planning labels its generic trajectory as "freeform".
-        // That is a producer identifier, not a deposition process identifier.
-        // Keep the planning data intact while removing the label from this
-        // analysis copy so the selected thickness model does not reject every
-        // synchronized spray interval.
-        for(auto& segment : m_session.trajectory.segments) {
-            if(segment.processId == "freeform") segment.processId.clear();
-            for(auto& point : segment.points) {
-                if(point.processId == "freeform") point.processId.clear();
-            }
-        }
-        m_session.waypoints = m_session.trajectory.flattenedPoints();
+        enableContinuousCoating(m_session.trajectory);
+        m_session.surfaceTargets = std::move(surfaceTargets);
         m_session.trajectoryName = QString::fromStdString(trajectory.name);
-        m_session.trajectoryInfo = makeTrajectoryInfo(trajectory, 0);
-        m_treePanel.setWaypoints(&m_session.waypoints);
+        rebuildTrajectoryTiming(0);
         m_status = trajectory.empty() ? QStringLiteral("Waiting for a shared trajectory.")
             : QStringLiteral("Shared model and trajectory synchronized. Ready for prediction.");
         if(m_active) { submitTrajectoryPreview(); applyVisualizationState(); }
@@ -1192,19 +1301,95 @@ namespace robot_qt_viewer
         publishStateChanged();
     }
 
+    void CoatingAnalysisModuleController::synchronizeProjectTrajectory(bool explicitlyEnabled)
+    {
+        if(anyPredictionRunning() || simulationActive() || reproductionActive()) {
+            m_projectTrajectoryUpdatePending = true;
+            return;
+        }
+        m_projectTrajectoryUpdatePending = false;
+        const auto& document = m_context.document();
+        const auto selectedId = enabledCoatingTrajectory(document);
+        const auto selectedKey = projectTrajectoryPrefix + selectedId.toStdString();
+        m_projectTrajectories.clear();
+        QJsonObject selected;
+        const std::string* selectedPayload = nullptr;
+        for(const auto& extension : document.extensions) {
+            if(extension.key.rfind(projectTrajectoryPrefix, 0) != 0) continue;
+            const auto record = QJsonDocument::fromJson(QByteArray::fromStdString(extension.serializedPayload)).object();
+            const auto points = record.value("points").toArray();
+            if(points.isEmpty()) continue;
+            const auto id = QString::fromStdString(extension.key.substr(sizeof(projectTrajectoryPrefix) - 1));
+            const auto name = QStringLiteral("%1 [%2]").arg(projectTrajectoryName(record, id)).arg(points.size());
+            m_projectTrajectories.push_back({id, name});
+            if(extension.key == selectedKey) {
+                selected = record;
+                selectedPayload = &extension.serializedPayload;
+            }
+        }
+        if(selectedPayload == nullptr) {
+            m_seenProjectTrajectoryId.clear();
+            m_seenProjectTrajectoryPayload.clear();
+            if(!m_loadedProjectTrajectoryId.isEmpty()) {
+                const auto mode = m_mode;
+                clearSession();
+                m_mode = mode;
+                ensureWorkpieceSelection();
+            }
+            return;
+        }
+        if(!explicitlyEnabled && m_seenProjectTrajectoryId == selectedId && m_seenProjectTrajectoryPayload == *selectedPayload) return;
+        QString objectId = selected.value("workpiece_id").toString();
+        if(objectId.isEmpty()) objectId = m_session.objectId;
+        const auto* object = findObject(document, objectId);
+        if(object == nullptr || object->objectType != "workpiece") {
+            m_status = QStringLiteral("请先选择涂层分析工件，再使用项目轨迹。");
+            emit statusMessageRequested(m_status, 5000);
+            return;
+        }
+        spraytrajectory::SprayTrajectory trajectory;
+        QString error;
+        CoatingProjectTrajectoryGeometry geometry;
+        if(!loadCoatingProjectTrajectory(document, selectedId, selected, trajectory, error, &geometry)) {
+            m_status = error;
+            emit statusMessageRequested(error, 5000);
+            return;
+        }
+        m_seenProjectTrajectoryId = selectedId;
+        m_seenProjectTrajectoryPayload = *selectedPayload;
+        if(std::abs(geometry.sprayAxisZSign) == 1) {
+            m_panel.setCollisionSprayDirection(geometry.sprayAxisZSign);
+        } else if(selected.value("producer") == QStringLiteral("freeform") &&
+            selected.contains("spray_axis") && selected.contains("feed_axis")) {
+            m_panel.setSourceAxes(selected.value("spray_axis").toInt(), selected.value("feed_axis").toInt());
+        }
+        synchronizePlanningData(objectId, trajectory, std::move(geometry.surfaceTargets));
+        m_loadedProjectTrajectoryId = selectedId;
+        m_status = QStringLiteral("已启用项目轨迹 %1（%2 点）。")
+            .arg(m_session.trajectoryName).arg(m_session.waypoints.size());
+    }
+
     void CoatingAnalysisModuleController::activate()
     {
         m_active = true;
+        if(usesPredictionGeometryMode()) {
+            m_session.showTcpPoints = true;
+        }
         if(IRobotQtViewerVisualizationViewportPort* services = m_context.visualizationViewport()) {
             services->setCoatingAnalysisView(true);
         }
         ensureWorkpieceSelection();
+        synchronizeProjectTrajectory(m_projectTrajectoryUpdatePending);
+        if(usesPredictionGeometryMode() && !m_session.waypoints.empty()) {
+            submitTrajectoryPreview();
+        }
         if(IRobotQtViewerVisualizationViewportPort* services = m_context.visualizationViewport()) {
             if(!m_session.objectId.isEmpty()) {
                 services->focusCoatingObject(m_session.objectId, 0.3);
             }
         }
         applyVisualizationState();
+        if(!m_session.hasResult) { restoreFootprintDisplay(); }
         if(m_session.hasResult) {
             if(IRobotQtViewerVisualizationViewportPort* services = m_context.visualizationViewport()) {
                 if(!services->setSurfaceScalarOverlayVisible(m_session.objectId, true)) {
@@ -1226,6 +1411,36 @@ namespace robot_qt_viewer
         refreshViewModel();
     }
 
+    void CoatingAnalysisModuleController::setAnalysisMode(CoatingAnalysisMode mode)
+    {
+        if(anyPredictionRunning() || m_mode == mode) {
+            return;
+        }
+        if(simulationActive()) {
+            exitSimulation();
+        } else if(reproductionActive()) {
+            exitReproduction();
+        } else if(speedOptimizationActive()) {
+            exitSpeedOptimization();
+        }
+        if(mode == CoatingAnalysisMode::Simulation) {
+            enterSimulation();
+            return;
+        }
+        if(mode == CoatingAnalysisMode::Reproduction) {
+            enterReproduction();
+            return;
+        }
+        if(mode == CoatingAnalysisMode::SpeedOptimization) {
+            enterSpeedOptimization();
+            return;
+        }
+        m_mode = CoatingAnalysisMode::Prediction;
+        synchronizeProjectTrajectory(m_projectTrajectoryUpdatePending);
+        submitTrajectoryPreview();
+        refreshViewModel();
+    }
+
     void CoatingAnalysisModuleController::deactivate()
     {
         if(simulationActive() && !anyPredictionRunning()) {
@@ -1236,9 +1451,9 @@ namespace robot_qt_viewer
         emit thicknessToolTipRequested(QString(), QPoint(), false);
         clearModelVisibilityOverrides();
         if(IRobotQtViewerVisualizationViewportPort* services = m_context.visualizationViewport()) {
-            services->setCoatingAnalysisView(false);
             services->setSurfaceScalarProbeEnabled(false, QString());
             services->setCoatingTrajectoryPreviewVisible(false);
+            services->setCoatingAnalysisView(false);
             if(m_session.hasResult) {
                 services->setSurfaceScalarOverlayVisible(m_session.objectId, false);
             }
@@ -1290,6 +1505,16 @@ namespace robot_qt_viewer
         connect(sprayPointsAction, &QAction::toggled,
             this, &CoatingAnalysisModuleController::setShowSprayPoints);
 
+        if(usesPredictionGeometryMode()) {
+            QAction* tcpPointsAction = visualizationMenu->addAction(
+                coatingAnalysisTranslate(m_languageCode, QStringLiteral("TCP Path and Points")));
+            tcpPointsAction->setCheckable(true);
+            tcpPointsAction->setChecked(m_session.showTcpPoints);
+            tcpPointsAction->setEnabled(!m_session.trajectory.empty());
+            connect(tcpPointsAction, &QAction::toggled,
+                this, &CoatingAnalysisModuleController::setShowTcpPoints);
+        }
+
         QAction* thicknessAction = visualizationMenu->addAction(
             coatingAnalysisTranslate(m_languageCode, QStringLiteral("Thickness Cloud")));
         thicknessAction->setCheckable(true);
@@ -1310,14 +1535,24 @@ namespace robot_qt_viewer
     void CoatingAnalysisModuleController::handleEvent(const RobotQtViewerEvent& event)
     {
         if(event.kind == RobotQtViewerEventKind::ProjectOpened) {
+            m_workpieceViewRequested = false;
+            m_seenProjectTrajectoryId.clear();
+            m_seenProjectTrajectoryPayload.clear();
+            m_projectTrajectoryUpdatePending = false;
+            m_refinedWorkpieces.clear();
             clearSession();
             ensureWorkpieceSelection();
+            synchronizeProjectTrajectory();
+            refreshViewModel();
         } else if(event.kind == RobotQtViewerEventKind::ViewportReloaded &&
             event.viewport.reloadSucceeded) {
             // The reload rebuilt the scene; re-apply the coating view mode so
             // robots stay hidden while the coating analysis workbench is active.
             if(IRobotQtViewerVisualizationViewportPort* services = m_context.visualizationViewport()) {
                 services->setCoatingAnalysisView(m_active);
+            }
+            if(m_active && usesPredictionGeometryMode() && !m_session.waypoints.empty()) {
+                submitTrajectoryPreview();
             }
             applyVisualizationState();
             if(simulationActive() && !anyPredictionRunning()) {
@@ -1328,13 +1563,27 @@ namespace robot_qt_viewer
                     services->focusCoatingObject(m_session.objectId, 0.3);
                 }
             }
+            restoreFootprintDisplay();
             applyOverlayAfterReload();
         } else if(event.kind == RobotQtViewerEventKind::ProjectDocumentChanged) {
+            for(auto it = m_refinedWorkpieces.begin(); it != m_refinedWorkpieces.end();) {
+                if(it.value()->matches(findObject(m_context.document(), it.key()))) {
+                    ++it;
+                } else {
+                    it = m_refinedWorkpieces.erase(it);
+                }
+            }
+            if(m_session.useRefinedMesh && !refinedWorkpiece(m_session.objectId)) {
+                resetFootprintRemesh();
+                updateWorkpieceMesh(false);
+            }
             if(!m_session.objectId.isEmpty() &&
                 findObject(m_context.document(), m_session.objectId) == nullptr) {
                 clearSession();
             }
             ensureWorkpieceSelection();
+            synchronizeProjectTrajectory(event.sourceId == QString::fromLatin1(coatingTrajectorySelectionSource) ||
+                event.sourceId == QString::fromLatin1(freeformCoatingHandoffSource));
             refreshViewModel();
         } else if(event.kind == RobotQtViewerEventKind::SelectionChanged) {
             selectWorkpieceFromTree(event.selection.objectId);
@@ -1526,6 +1775,9 @@ namespace robot_qt_viewer
 
     bool CoatingAnalysisModuleController::loadTrajectory(const QString& path, double scaleToMeters)
     {
+        if(anyPredictionRunning() || simulationActive()) {
+            return false;
+        }
         const std::filesystem::path sourcePath(path.toStdWString());
         if(!std::filesystem::exists(sourcePath)) {
             m_status = QStringLiteral("Spray trajectory was not found: %1").arg(path);
@@ -1541,8 +1793,9 @@ namespace robot_qt_viewer
         loadOptions.lengthScaleToMeters = scaleToMeters;
         loadOptions.velocityScaleToMetersPerSecond = scaleToMeters;
         loadOptions.accelerationScaleToMetersPerSecondSquared = scaleToMeters;
-        const spraytrajectory::SprayTrajectoryLoadResult loadResult =
-            spraytrajectory::SprayTrajectoryIo::loadText(sourcePath, loadOptions);
+        loadOptions.ignorePointTimestamps = usesPredictionGeometryMode();
+        auto loadResult =
+            spraytrajectory::SprayTrajectoryIo::loadFile(sourcePath, loadOptions);
         if(!loadResult.success) {
             m_status = loadResult.warnings.empty()
                 ? QStringLiteral("Failed to load the spray trajectory.")
@@ -1550,6 +1803,37 @@ namespace robot_qt_viewer
             refreshViewModel();
             emit statusMessageRequested(m_status, 5000);
             return false;
+        }
+
+        const bool useUserFrame = usesPredictionGeometryMode();
+        Eigen::Isometry3d fileFromWorld = Eigen::Isometry3d::Identity();
+        if(useUserFrame) {
+            try {
+                auto frame = userCoordinateFrame(m_context.document());
+                if(auto* viewport = m_context.motionPlanningViewport()) {
+                    viewport->userCoordinateFrame(frame);
+                }
+                const auto worldFromUser = coordinateTransform(frame);
+                fileFromWorld = worldFromUser.inverse();
+                for(auto& segment : loadResult.trajectory.segments) {
+                    for(auto& point : segment.points) {
+                        if(!point.tcpPose.matrix().allFinite()) {
+                            throw std::runtime_error("The trajectory contains a non-finite pose.");
+                        }
+                        point.tcpPose = worldFromUser * point.tcpPose;
+                        point.targetNormal = worldFromUser.linear() * point.targetNormal;
+                    }
+                }
+                for(auto& point : loadResult.trajectory.baseCartesianTrajectory.points) {
+                    point.tcpPose = worldFromUser * point.tcpPose;
+                }
+            } catch(const std::exception& error) {
+                m_status = QStringLiteral("Cannot import trajectory in the user coordinate system: %1")
+                    .arg(QString::fromUtf8(error.what()));
+                refreshViewModel();
+                emit statusMessageRequested(m_status, 5000);
+                return false;
+            }
         }
 
         if(IRobotQtViewerVisualizationViewportPort* services = m_context.visualizationViewport()) {
@@ -1561,16 +1845,21 @@ namespace robot_qt_viewer
         }
         m_session.clearResult();
         resetReferenceResult();
-        m_session.trajectory = loadResult.trajectory;
-        m_session.waypoints = loadResult.trajectory.flattenedPoints();
+        m_hasSharedPlanningInput = false;
+        m_loadedProjectTrajectoryId.clear();
+        m_session.originalTrajectory = {};
+        m_session.hasOriginalTrajectory = false;
+        m_session.speedOptimization = {};
+        m_session.hasSpeedOptimizationResult = false;
+        m_session.trajectory = std::move(loadResult.trajectory);
+        enableContinuousCoating(m_session.trajectory);
+        m_session.surfaceTargets.clear();
         m_hasLocalPreview = false;
         m_localPreviewDetails.clear();
-        m_session.trajectoryName = QString::fromStdString(loadResult.trajectory.name);
+        m_session.trajectoryName = QString::fromStdString(m_session.trajectory.name);
         m_session.trajectoryPath = path;
-        m_session.trajectoryInfo = makeTrajectoryInfo(
-            loadResult.trajectory,
-            loadResult.warnings.size());
-        m_treePanel.setWaypoints(&m_session.waypoints);
+        m_session.trajectoryFileFromWorld = fileFromWorld;
+        rebuildTrajectoryTiming(loadResult.warnings.size());
         submitTrajectoryPreview();
         if(m_panel.periodicLocalPredictionEnabled() && hasEffectiveRotationAxis()) {
             applyModelVisibilityOverrides();
@@ -1578,7 +1867,13 @@ namespace robot_qt_viewer
         }
         m_hasCurrentThickness = false;
         emit thicknessToolTipRequested(QString(), QPoint(), false);
-        m_status = QStringLiteral("Trajectory loaded. Ready for GPU thickness prediction.");
+        if(useUserFrame) {
+            m_status = QStringLiteral("轨迹已按 USER 坐标系导入，并按 TCP 路径和速度重算时间。");
+        } else if(spraytrajectory::SprayTrajectoryIo::isRobotProgram(sourcePath)) {
+            m_status = QStringLiteral("Robot program trajectory loaded. Timing is estimated from target distances and speeds.");
+        } else {
+            m_status = QStringLiteral("Trajectory loaded. Ready for GPU thickness prediction.");
+        }
         refreshViewModel();
         publishStateChanged();
         emit statusMessageRequested(m_status, 3000);
@@ -1635,11 +1930,182 @@ namespace robot_qt_viewer
             return;
         }
         double scaleToMeters = 0.001;
-        if(!PaintingAnalysisDialogService::selectTrajectoryUnitScale(
+        if(!spraytrajectory::SprayTrajectoryIo::isRobotProgram(
+               std::filesystem::path(path.toStdWString())) &&
+           !PaintingAnalysisDialogService::selectTrajectoryUnitScale(
                &m_panel, path, scaleToMeters)) {
             return;
         }
         loadTrajectory(path, scaleToMeters);
+    }
+
+    void CoatingAnalysisModuleController::startFootprintRemesh(std::optional<bool> optimizeAfter)
+    {
+        if(anyPredictionRunning() || !usesPredictionGeometryMode()) { return; }
+        const auto* object = findObject(m_context.document(), m_session.objectId);
+        if(!object || object->objectType != "workpiece") { return; }
+        try {
+            const auto sourcePath = simulation_project::AssetResolver::resolveProjectPath(
+                makeResolveContext(m_context.projectSession()), object->sourcePath).generic_u8string();
+            std::string loadError;
+            auto model = assetcore::AssetManager::instance().tryLoadModel(
+                sourcePath, static_cast<float>(object->visualScale), &loadError);
+            if(!model) {
+                throw std::runtime_error(loadError.empty() ? "Failed to load the workpiece mesh." : loadError);
+            }
+            auto request = std::make_shared<FootprintRemeshResult>();
+            request->objectId = m_session.objectId;
+            const auto cached = refinedWorkpiece(request->objectId);
+            request->modelId = cached ? cached->modelId : QUuid::createUuid().toString();
+            request->objectSourcePath = object->sourcePath;
+            request->visualScale = object->visualScale;
+            request->worldFromModel = makeTransform(object->transform);
+            request->options.minTrianglesPerFootprint = m_panel.footprintTriangleCount();
+            request->options.sprayHeightMeters = m_panel.footprintHeightMeters();
+            auto job = std::make_unique<FootprintRemeshJob>();
+            job->optimizeAfter = optimizeAfter;
+            job->worker = std::thread([pending = job.get(), request, cache = cached,
+                                         model = std::move(model), sourcePath, name = object->name] {
+                try {
+                    request->fingerprint = PaintingAnalysisMeshAdapter::meshFingerprint(*model,
+                        sourcePath, request->worldFromModel);
+                    const auto& options = request->options;
+                    // The UI supplies the default PaperGaussian model and a full-workpiece selection.
+                    if(cache && cache->objectId == request->objectId && cache->fingerprint == request->fingerprint
+                        && cache->options.sprayHeightMeters == options.sprayHeightMeters
+                        && cache->options.minTrianglesPerFootprint == options.minTrianglesPerFootprint
+                        && cache->options.deposition.sigmaPhiRadians == options.deposition.sigmaPhiRadians
+                        && cache->options.deposition.sigmaPsiRadians == options.deposition.sigmaPsiRadians
+                        && cache->options.targetFaceIndices == options.targetFaceIndices) {
+                        pending->result = cache;
+                        pending->cacheHit = true;
+                    } else if(!pending->cancel) {
+                        auto input = PaintingAnalysisMeshAdapter::build(
+                            *model, name, sourcePath, request->worldFromModel);
+                        auto [workpiece, report] = spraythickness::remeshWorkpieceForFootprint(
+                            input.workpiece, options, [pending] { return pending->cancel.load(); },
+                            [pending](int percent, const std::string& stage) {
+                                const std::lock_guard<std::mutex> lock(pending->progressMutex);
+                                pending->progress = QStringLiteral("%1% · %2").arg(percent).arg(QString::fromStdString(stage));
+                            });
+                        request->report = std::move(report);
+                        if(request->report.success && !pending->cancel) {
+                            input = {};
+                            request->mesh = PaintingAnalysisMeshAdapter::fromRemeshed(
+                                std::move(workpiece), request->worldFromModel);
+                            request->modelInfo = makeModelInfo(
+                                *request->mesh.displayModel, request->worldFromModel);
+                        }
+                        pending->result = request;
+                    }
+                } catch(const std::exception& error) {
+                    pending->error = QString::fromStdString(error.what());
+                }
+                pending->done = true;
+            });
+            m_footprintJob = std::move(job);
+            m_footprintStatus = QStringLiteral("Preparing the workpiece mesh…");
+            m_footprintTimer->start();
+        } catch(const std::exception& error) {
+            m_footprintStatus = QString::fromStdString(error.what());
+        }
+        refreshViewModel();
+    }
+
+    void CoatingAnalysisModuleController::pollFootprintRemesh()
+    {
+        if(!m_footprintJob) { return; }
+        if(!m_footprintJob->done) {
+            QString progress;
+            if(m_footprintJob->cancel) {
+                progress = QStringLiteral("Cancelling mesh refinement…");
+            } else {
+                const std::lock_guard<std::mutex> lock(m_footprintJob->progressMutex);
+                progress = m_footprintJob->progress;
+            }
+            if(!progress.isEmpty() && progress != m_footprintStatus) {
+                m_footprintStatus = progress;
+                refreshViewModel();
+            }
+            return;
+        }
+        m_footprintTimer->stop();
+        auto job = std::move(m_footprintJob);
+        const auto& result = job->result;
+        bool ready = false;
+        if(job->cancel || (result && result->report.cancelled)) {
+            m_footprintStatus = QStringLiteral("Mesh refinement cancelled.");
+        } else if(!job->error.isEmpty()) {
+            m_footprintStatus = job->error;
+        } else if(result && !result->report.success) {
+            m_footprintStatus = QString::fromStdString(result->report.message);
+        } else if(result && result->matches(findObject(m_context.document(), m_session.objectId))) {
+            const bool changed = !m_session.useRefinedMesh || refinedWorkpiece(m_session.objectId) != result;
+            m_refinedWorkpieces.insert(result->objectId, result);
+            ready = true;
+            m_footprintStatus = job->cacheHit ? QStringLiteral("Reused the refined mesh.")
+                : QStringLiteral("Spray footprint mesh ready.");
+            if(changed) { updateWorkpieceMesh(true); }
+            publishStateChanged();
+        } else {
+            m_footprintStatus = QStringLiteral("The selected workpiece changed during mesh refinement.");
+        }
+        refreshViewModel();
+        if(ready && job->optimizeAfter && speedOptimizationActive() && m_active) {
+            optimizeSpeedsOnSelectedMesh(*job->optimizeAfter);
+        }
+    }
+
+    void CoatingAnalysisModuleController::resetFootprintRemesh()
+    {
+        if(m_footprintJob) { m_footprintJob->cancel = true; }
+        m_footprintStatus.clear();
+    }
+
+    std::shared_ptr<const CoatingAnalysisModuleController::FootprintRemeshResult>
+    CoatingAnalysisModuleController::refinedWorkpiece(const QString& objectId) const
+    {
+        const auto result = m_refinedWorkpieces.value(objectId);
+        return result && result->matches(findObject(m_context.document(), objectId))
+            ? result : nullptr;
+    }
+
+    QString CoatingAnalysisModuleController::sourceWorkpieceId(const QString& modelId) const
+    {
+        for(const auto& result : m_refinedWorkpieces) {
+            if(result->modelId == modelId) {
+                return result->objectId;
+            }
+        }
+        return modelId;
+    }
+
+    void CoatingAnalysisModuleController::updateWorkpieceMesh(bool refined)
+    {
+        if(auto* services = m_context.visualizationViewport()) {
+            services->setSurfaceScalarProbeEnabled(false, QString());
+            services->clearSurfaceScalarOverlay(m_session.objectId);
+            services->clearCoatingPredictionModel(m_session.objectId);
+        }
+        m_session.clearResult();
+        m_hasCurrentThickness = false;
+        resetReferenceResult();
+        m_session.useRefinedMesh = refined;
+        updateSelectedModelInfo();
+        restoreFootprintDisplay();
+    }
+
+    void CoatingAnalysisModuleController::restoreFootprintDisplay()
+    {
+        if(!m_active || !m_session.useRefinedMesh || !usesPredictionGeometryMode()) { return; }
+        const auto refined = refinedWorkpiece(m_session.objectId);
+        if(!refined) { return; }
+        if(auto* services = m_context.visualizationViewport()) {
+            QString error;
+            if(!services->setCoatingPredictionModel(m_session.objectId, *refined->mesh.displayModel, &error)) {
+                m_footprintStatus = error.isEmpty() ? QStringLiteral("The refined mesh could not be displayed.") : error;
+            }
+        }
     }
 
     void CoatingAnalysisModuleController::predictThickness()
@@ -1686,27 +2152,25 @@ namespace robot_qt_viewer
         const std::filesystem::path sourcePath = simulation_project::AssetResolver::resolveProjectPath(
             makeResolveContext(m_context.projectSession()),
             object->sourcePath);
-        std::string loadError;
-        const std::shared_ptr<assetcore::ModelDesc> model =
-            assetcore::AssetManager::instance().tryLoadModel(
-                sourcePath.generic_u8string(),
-                static_cast<float>(object->visualScale),
-                &loadError);
-        if(!model) {
-            m_status = QString::fromStdString(loadError.empty()
-                ? "Failed to load the analysis mesh."
-                : loadError);
-            refreshViewModel();
-            return;
-        }
-
         try {
+            const auto refined = m_session.useRefinedMesh ? refinedWorkpiece(m_session.objectId) : nullptr;
+            std::shared_ptr<assetcore::ModelDesc> model;
+            if(!refined) {
+                std::string loadError;
+                model = assetcore::AssetManager::instance().tryLoadModel(
+                    sourcePath.generic_u8string(), static_cast<float>(object->visualScale), &loadError);
+                if(!model) {
+                    throw std::runtime_error(loadError.empty() ? "Failed to load the analysis mesh." : loadError);
+                }
+            }
             const Eigen::Isometry3d worldFromModel = makeTransform(object->transform);
             PaintingAnalysisMeshData mesh;
             const bool localCandidateMode =
                 m_panel.localCandidateVertexPredictionEnabled();
             std::vector<std::uint32_t> restrictedPredictionVertices;
-            if(m_panel.adaptiveMeshPredictionEnabled()) {
+            if(refined) {
+                mesh = refined->mesh;
+            } else if(m_panel.adaptiveMeshPredictionEnabled()) {
                 AdaptiveMeshOptions adaptiveOptions;
                 adaptiveOptions.axisOrigin = effectiveRotationAxisOrigin();
                 adaptiveOptions.axisDirection = effectiveRotationAxisDirection();
@@ -1776,7 +2240,9 @@ namespace robot_qt_viewer
             m_session.clearResult();
             m_session.binding = std::move(mesh.binding);
             m_session.predictionDisplayModel = std::move(mesh.displayModel);
-            if(m_panel.adaptiveMeshPredictionEnabled()) {
+            if(refined) {
+                restoreFootprintDisplay();
+            } else if(m_panel.adaptiveMeshPredictionEnabled()) {
                 QString displayError;
                 if(!m_session.predictionDisplayModel
                     || !services->setCoatingPredictionModel(
@@ -1825,14 +2291,20 @@ namespace robot_qt_viewer
             spraythickness::ThicknessPredictionTask task;
             task.model = m_panel.thicknessModel();
             task.workpiece = std::move(mesh.workpiece);
-            task.trajectory = m_session.trajectory;
+            if(speedOptimizationActive() && m_session.hasSpeedOptimizationResult) {
+                // GPU prediction consumes a transient nozzle path. The session retains the sparse TCPs.
+                const Eigen::Vector3d offset = m_panel.sprayPointOffsetMeters() * m_panel.tcpOffsetDirectionLocal();
+                task.trajectory = optimizedCoatingNozzleTrajectory(m_session.trajectory, offset);
+                task.options.base.trajectorySamplingMode = spraythickness::TrajectorySamplingMode::OriginalPoints;
+            } else {
+                rebuildTrajectoryTiming(m_session.trajectoryInfo.warningCount);
+                task.trajectory = trajectoryForPrediction(task.options.base);
+            }
             task.tool.name = "Legacy spray gun";
             task.tool.sprayDirectionLocal = m_panel.sprayDirectionLocal();
             task.tool.powderFeedDirectionLocal = m_panel.powderFeedDirectionLocal();
             task.process.id = spraythickness::thicknessModelId(task.model);
             task.process.name = task.process.id;
-            task.options.base.trajectorySamplingMode = m_panel.trajectorySamplingMode();
-            task.options.base.timeStep = m_panel.timeStepSeconds();
             task.options.enableBvhOcclusion = m_panel.bvhOcclusionEnabled();
             task.options.enableHistoryCorrection = m_panel.historyCorrectionEnabled();
             task.options.base.autoFlipBackFacingNormals =
@@ -1944,9 +2416,269 @@ namespace robot_qt_viewer
         return m_mode == CoatingAnalysisMode::Reproduction;
     }
 
+    bool CoatingAnalysisModuleController::speedOptimizationActive() const
+    {
+        return m_mode == CoatingAnalysisMode::SpeedOptimization;
+    }
+
+    bool CoatingAnalysisModuleController::usesPredictionGeometryMode() const
+    {
+        return m_mode == CoatingAnalysisMode::Prediction
+            || m_mode == CoatingAnalysisMode::SpeedOptimization;
+    }
+
     bool CoatingAnalysisModuleController::anyPredictionRunning() const
     {
-        return m_predictionJob->isRunning() || m_reproductionJob->isRunning();
+        return m_footprintJob || m_predictionJob->isRunning() || m_reproductionJob->isRunning();
+    }
+
+    void CoatingAnalysisModuleController::enterSpeedOptimization()
+    {
+        if(anyPredictionRunning()) {
+            return;
+        }
+        m_mode = CoatingAnalysisMode::SpeedOptimization;
+        m_status = QStringLiteral("Trajectory speed optimization mode active.");
+        synchronizeProjectTrajectory(m_projectTrajectoryUpdatePending);
+        submitTrajectoryPreview();
+        refreshViewModel();
+        emit statusMessageRequested(m_status, 3000);
+    }
+
+    void CoatingAnalysisModuleController::exitSpeedOptimization()
+    {
+        if(anyPredictionRunning()) {
+            return;
+        }
+        if(m_mode == CoatingAnalysisMode::SpeedOptimization) {
+            m_mode = CoatingAnalysisMode::Prediction;
+        }
+        submitTrajectoryPreview();
+        refreshViewModel();
+    }
+
+    void CoatingAnalysisModuleController::runSpeedOptimization(bool runPredictionAfter)
+    {
+        if(anyPredictionRunning() || !speedOptimizationActive()) {
+            return;
+        }
+        if(m_session.trajectory.empty()) {
+            return;
+        }
+        optimizeSpeedsOnSelectedMesh(runPredictionAfter);
+    }
+
+    void CoatingAnalysisModuleController::optimizeSpeedsOnSelectedMesh(bool runPredictionAfter)
+    {
+        const simulation_project::SceneObjectDesc* object =
+            findObject(m_context.document(), m_session.objectId);
+        if(!object || object->objectType != "workpiece" || m_session.trajectory.empty()) {
+            m_status = QStringLiteral("The analysis model, trajectory, or viewport is unavailable.");
+            m_speedOptimizationStatus = m_status;
+            refreshViewModel();
+            return;
+        }
+
+        try {
+            sprayoptimization::PassSpeedOptimizationTask optTask;
+            const auto refined = m_session.useRefinedMesh ? refinedWorkpiece(m_session.objectId) : nullptr;
+            if(refined) {
+                optTask.workpiece = refined->mesh.workpiece;
+            } else {
+                const auto sourcePath = simulation_project::AssetResolver::resolveProjectPath(
+                    makeResolveContext(m_context.projectSession()), object->sourcePath).generic_u8string();
+                std::string loadError;
+                const auto model = assetcore::AssetManager::instance().tryLoadModel(
+                    sourcePath, static_cast<float>(object->visualScale), &loadError);
+                if(!model) {
+                    throw std::runtime_error(loadError.empty() ? "Failed to load the workpiece mesh." : loadError);
+                }
+                optTask.workpiece = PaintingAnalysisMeshAdapter::build(
+                    *model, object->name, sourcePath, makeTransform(object->transform)).workpiece;
+            }
+            if(optTask.workpiece.empty()) {
+                m_status = QStringLiteral("The model has no mesh vertices.");
+                m_speedOptimizationStatus = m_status;
+                refreshViewModel();
+                return;
+            }
+
+            if(!m_session.hasOriginalTrajectory) {
+                m_session.originalTrajectory = m_session.trajectory;
+                m_session.hasOriginalTrajectory = true;
+            }
+
+            optTask.initialTrajectory = m_session.originalTrajectory;
+            optTask.tool.name = "Spray gun";
+            optTask.tool.sprayDirectionLocal = m_panel.sprayDirectionLocal();
+            optTask.tool.powderFeedDirectionLocal = m_panel.powderFeedDirectionLocal();
+            optTask.process.id = spraythickness::thicknessModelId(m_panel.thicknessModel());
+            optTask.process.name = optTask.process.id;
+            optTask.options = m_panel.speedOptimizationOptions();
+
+            sprayoptimization::PassSpeedOptimizationResult optResult =
+                sprayoptimization::SprayTrajectoryOptimizer::optimizeContinuousPassSpeeds(optTask);
+            if(!optResult.success) {
+                m_status = optResult.warnings.empty()
+                    ? QStringLiteral("Speed optimization produced no valid spray passes.")
+                    : QString::fromStdString(optResult.warnings.front());
+                m_speedOptimizationStatus = m_status;
+                refreshViewModel();
+                emit statusMessageRequested(m_status, 5000);
+                return;
+            }
+
+            if(IRobotQtViewerVisualizationViewportPort* services = m_context.visualizationViewport()) {
+                services->setSurfaceScalarProbeEnabled(false, QString());
+                if(m_session.hasResult) {
+                    services->clearSurfaceScalarOverlay(m_session.objectId);
+                }
+            }
+            m_session.clearResult();
+            m_session.trajectory = optResult.trajectory;
+            m_session.waypoints = m_session.trajectory.flattenedPoints();
+            m_session.trajectoryInfo = makeTrajectoryInfo(
+                m_session.trajectory,
+                optResult.warnings.size());
+            m_session.speedOptimization = std::move(optResult);
+            m_session.optimizationReferenceSpeed = optTask.options.referenceSpeedMetersPerSecond;
+            m_session.hasSpeedOptimizationResult = true;
+            m_treePanel.setWaypoints(&m_session.waypoints);
+            submitTrajectoryPreview();
+
+            const auto& diag = m_session.speedOptimization.diagnostics;
+            const auto& beforeM = m_session.speedOptimization.overallBeforeMetrics;
+            const auto& afterM = m_session.speedOptimization.overallAfterMetrics;
+            m_speedOptimizationStatus = QStringLiteral(
+                "Multi-pass surface flux / FANUC 8 ms, Box(36) x 2 (%1 ms)\n"
+                "Optimized %2 of %3 passes, %4 moves\n"
+                "Track spacing %5 mm (measured %6 mm), target %7 um\n"
+                "CV %8 -> %9%, range %10 -> %11 um, RMSE %12 -> %13 um\n"
+                "Spray time %14 -> %15 s, locked commands %16..%17 mm/s")
+                .arg(diag.elapsedMilliseconds, 0, 'f', 2)
+                .arg(diag.optimizedPassCount).arg(diag.detectedPassCount).arg(diag.totalMotionSegments)
+                .arg(diag.nominalTrackSpacingMeters * 1000, 0, 'f', 2)
+                .arg(diag.detectedNominalSpacingMeters * 1000, 0, 'f', 2)
+                .arg(m_session.speedOptimization.targetThicknessMeters * 1e6, 0, 'f', 2)
+                .arg(beforeM.coefficientOfVariation * 100, 0, 'f', 2)
+                .arg(afterM.coefficientOfVariation * 100, 0, 'f', 2)
+                .arg(beforeM.rangeThicknessMeters * 1e6, 0, 'f', 2)
+                .arg(afterM.rangeThicknessMeters * 1e6, 0, 'f', 2)
+                .arg(beforeM.rmseMeters * 1e6, 0, 'f', 2)
+                .arg(afterM.rmseMeters * 1e6, 0, 'f', 2)
+                .arg(diag.beforeSpraySeconds, 0, 'f', 3).arg(diag.afterSpraySeconds, 0, 'f', 3)
+                .arg(diag.minAssignedSpeedMetersPerSecond * 1000, 0, 'f', 0)
+                .arg(diag.maxAssignedSpeedMetersPerSecond * 1000, 0, 'f', 0);
+            for(const std::string& warning : m_session.speedOptimization.warnings) {
+                m_speedOptimizationStatus += QStringLiteral("\nWarning: ")
+                    + QString::fromStdString(warning);
+            }
+            m_status = QStringLiteral("Speed optimization completed.");
+            refreshViewModel();
+            publishStateChanged();
+            emit statusMessageRequested(m_status, 4000);
+
+            if(runPredictionAfter) {
+                predictThickness();
+            }
+        } catch(const std::exception& ex) {
+            m_status = QStringLiteral("Speed optimization failed: %1")
+                .arg(QString::fromUtf8(ex.what()));
+            m_speedOptimizationStatus = m_status;
+            refreshViewModel();
+            emit statusMessageRequested(m_status, 5000);
+        }
+    }
+
+    void CoatingAnalysisModuleController::restoreOriginalTrajectorySpeeds()
+    {
+        if(anyPredictionRunning() || !m_session.hasOriginalTrajectory) {
+            return;
+        }
+        if(IRobotQtViewerVisualizationViewportPort* services = m_context.visualizationViewport()) {
+            services->setSurfaceScalarProbeEnabled(false, QString());
+            if(m_session.hasResult) {
+                services->clearSurfaceScalarOverlay(m_session.objectId);
+            }
+        }
+        m_session.clearResult();
+        m_session.trajectory = m_session.originalTrajectory;
+        m_session.hasOriginalTrajectory = false;
+        m_session.speedOptimization = sprayoptimization::PassSpeedOptimizationResult();
+        m_session.hasSpeedOptimizationResult = false;
+        rebuildTrajectoryTiming(0);
+        submitTrajectoryPreview();
+        m_status = QStringLiteral("Original trajectory speeds restored. Timing recalculated.");
+        m_speedOptimizationStatus = m_status;
+        refreshViewModel();
+        publishStateChanged();
+        emit statusMessageRequested(m_status, 3000);
+    }
+
+    void CoatingAnalysisModuleController::exportSpeedOptimizationResult()
+    {
+        if(anyPredictionRunning() || !m_session.hasSpeedOptimizationResult) {
+            return;
+        }
+        const QFileInfo source(m_session.trajectoryPath);
+        const bool sourceIsLs = source.suffix().compare(QStringLiteral("ls"), Qt::CaseInsensitive) == 0;
+        QString format;
+        const QString savePath = PaintingAnalysisDialogService::selectSpeedResultFile(
+            &m_panel, m_session.trajectoryPath, m_languageCode, format);
+        if(savePath.isEmpty()) return;
+        std::string errorMessage;
+        bool ok = false;
+        try {
+            using sprayoptimization::SprayTrajectoryOptimizer;
+            const auto& result = m_session.speedOptimization;
+            if(format == "csv") {
+                ok = SprayTrajectoryOptimizer::exportSpeedMatrixCsv(result,
+                    std::filesystem::path(savePath.toStdWString()).string(), &errorMessage);
+            } else if(format == "txt") {
+                ok = SprayTrajectoryOptimizer::exportTrajectoryPointText(result.trajectory,
+                    std::filesystem::path(savePath.toStdWString()).string(), &errorMessage);
+            } else {
+                QByteArray content;
+                if(format == "ls" && sourceIsLs) {
+                    QFile original(source.absoluteFilePath());
+                    if(!original.open(QIODevice::ReadOnly))
+                        throw std::runtime_error(original.errorString().toStdString());
+                    std::string updated;
+                    if(!SprayTrajectoryOptimizer::updateFanucLsSpeeds(original.readAll().toStdString(),
+                           result.trajectory, updated, &errorMessage))
+                        throw std::runtime_error(errorMessage);
+                    content = QByteArray::fromStdString(updated);
+                } else {
+                    QJsonObject record;
+                    rws_native_program::TrajectoryConfiguration configuration;
+                    if(!m_loadedProjectTrajectoryId.isEmpty()) {
+                        record = QJsonDocument::fromJson(QByteArray::fromStdString(m_seenProjectTrajectoryPayload)).object();
+                        if(format == "ls") {
+                            configuration = rws_native_planning::CollisionOptimizationService::resolveFanucConfiguration(
+                                m_context.document(), projectBasePath(m_context.projectSession()),
+                                record.value("robot_id").toString(), record.value("joint_names").toArray());
+                        }
+                    }
+                    content = coatingSpeedTrajectoryContent(result.trajectory, format,
+                        QFileInfo(savePath).completeBaseName(), m_session.trajectoryFileFromWorld, record,
+                        m_session.optimizationReferenceSpeed, configuration);
+                }
+                QSaveFile file(savePath);
+                ok = file.open(QIODevice::WriteOnly) && file.write(content) == content.size() && file.commit();
+                if(!ok) errorMessage = file.errorString().toStdString();
+            }
+        } catch(const std::exception& error) {
+            errorMessage = error.what();
+        }
+
+        if(!ok) {
+            m_status = QStringLiteral("Export failed: %1")
+                .arg(QString::fromStdString(errorMessage));
+        } else {
+            m_status = QStringLiteral("Exported speed optimization result to %1").arg(savePath);
+        }
+        refreshViewModel();
+        emit statusMessageRequested(m_status, 4000);
     }
 
     void CoatingAnalysisModuleController::enterSimulation()
@@ -2183,8 +2915,7 @@ namespace robot_qt_viewer
         // sampling controls effective here as well, so a requested time step
         // produces interpolated deposition intervals instead of silently
         // reverting to the source points.
-        task.options.base.trajectorySamplingMode = m_panel.trajectorySamplingMode();
-        task.options.base.timeStep = m_panel.timeStepSeconds();
+        m_panel.configureTrajectorySampling(task.options.base);
         task.options.enableBvhOcclusion = m_panel.bvhOcclusionEnabled();
         task.options.enableHistoryCorrection = m_panel.historyCorrectionEnabled();
         task.options.base.autoFlipBackFacingNormals =
@@ -2259,6 +2990,9 @@ namespace robot_qt_viewer
             return;
         }
         m_mode = CoatingAnalysisMode::Reproduction;
+        if(m_active) {
+            submitTrajectoryPreview();
+        }
         m_reproductionStatus = m_session.hasReproductionResult
             ? m_reproductionStatus
             : QStringLiteral("Select a published algorithm and run its reproduction.");
@@ -2272,7 +3006,11 @@ namespace robot_qt_viewer
             return;
         }
         m_mode = CoatingAnalysisMode::Prediction;
+        if(m_active) {
+            submitTrajectoryPreview();
+        }
         m_status = QStringLiteral("Exited algorithm reproduction mode.");
+        synchronizeProjectTrajectory(m_projectTrajectoryUpdatePending);
         refreshViewModel();
     }
 
@@ -2351,9 +3089,7 @@ namespace robot_qt_viewer
                     m_panel.powderFeedDirectionLocal();
                 task.process.id = spraythickness::thicknessModelId(task.model);
                 task.process.name = task.process.id;
-                task.options.base.trajectorySamplingMode =
-                    m_panel.trajectorySamplingMode();
-                task.options.base.timeStep = m_panel.timeStepSeconds();
+                m_panel.configureTrajectorySampling(task.options.base);
                 task.options.enableBvhOcclusion = m_panel.bvhOcclusionEnabled();
                 task.options.enableHistoryCorrection =
                     m_panel.historyCorrectionEnabled();
@@ -2701,13 +3437,11 @@ namespace robot_qt_viewer
         }
 
         spraythickness::ThicknessPredictionTask task;
-        task.trajectory = m_session.trajectory;
+        task.trajectory = trajectoryForPrediction(task.options.base);
         task.tool.name = "Legacy spray gun";
         task.tool.sprayDirectionLocal = m_panel.sprayDirectionLocal();
         task.tool.powderFeedDirectionLocal = m_panel.powderFeedDirectionLocal();
         task.process.id = spraythickness::thicknessModelId(m_panel.thicknessModel());
-        task.options.base.trajectorySamplingMode = m_panel.trajectorySamplingMode();
-        task.options.base.timeStep = m_panel.timeStepSeconds();
         task.options.periodicLocal.enabled = true;
         task.options.periodicLocal.axisOrigin = effectiveRotationAxisOrigin();
         task.options.periodicLocal.axisDirection = effectiveRotationAxisDirection();
@@ -3188,6 +3922,7 @@ namespace robot_qt_viewer
             services->clearCoatingPredictionModel(objectId);
             m_session.clearResult();
             m_status = QString::fromLocal8Bit(exception.what());
+            restoreFootprintDisplay();
             if(objectId == QString::fromLatin1(kSimulationPlateObjectId)) {
                 m_simulationStatus = m_status + QStringLiteral("\n") + m_simulationReadyStatus;
             }
@@ -3213,6 +3948,7 @@ namespace robot_qt_viewer
             services->clearCoatingPredictionModel(m_session.objectId);
         }
         m_session.clearResult();
+        restoreFootprintDisplay();
         m_status = message.isEmpty()
             ? QStringLiteral("GPU thickness prediction failed.")
             : message;
@@ -3243,6 +3979,13 @@ namespace robot_qt_viewer
     void CoatingAnalysisModuleController::setShowSprayPoints(bool enabled)
     {
         m_session.showSprayPoints = enabled;
+        updateTrajectoryPreviewVisibility();
+        refreshViewModel();
+    }
+
+    void CoatingAnalysisModuleController::setShowTcpPoints(bool enabled)
+    {
+        m_session.showTcpPoints = enabled;
         updateTrajectoryPreviewVisibility();
         refreshViewModel();
     }
@@ -3308,13 +4051,22 @@ namespace robot_qt_viewer
         publishStateChanged();
     }
 
-    void CoatingAnalysisModuleController::selectWorkpiece(const QString& objectId)
+    void CoatingAnalysisModuleController::selectWorkpiece(const QString& objectId, std::optional<bool> refined)
     {
         const simulation_project::SceneObjectDesc* object =
             findObject(m_context.document(), objectId);
+        const bool hasRefined = static_cast<bool>(refinedWorkpiece(objectId));
         if(object == nullptr || object->objectType != "workpiece" ||
-            objectId == m_session.objectId || anyPredictionRunning()) {
+            (refined.value_or(false) && !hasRefined) || anyPredictionRunning()) {
             refreshViewModel();
+            return;
+        }
+        if(objectId == m_session.objectId) {
+            if(refined && *refined != m_session.useRefinedMesh) {
+                updateWorkpieceMesh(*refined);
+                refreshViewModel();
+                publishStateChanged();
+            }
             return;
         }
 
@@ -3334,10 +4086,9 @@ namespace robot_qt_viewer
         m_session.minimumDisplayThicknessMeters = 0.0;
         m_session.maximumDisplayThicknessMeters = 0.0;
         resetReferenceResult();
+        resetFootprintRemesh();
         m_session.objectId = objectId;
-        m_session.modelName = QString::fromStdString(object->name);
-        m_session.sourcePath = QString::fromStdString(object->sourcePath);
-        m_session.modelInfo = CoatingAnalysisModelInfo();
+        m_session.useRefinedMesh = refined.value_or(hasRefined);
         m_hasRotationAxis = false;
         m_rotationPreviewWorkpiece = sprayworkpiece::WorkpieceModel();
         m_rotationSurfaceTriangleIndices.clear();
@@ -3349,6 +4100,7 @@ namespace robot_qt_viewer
         m_panel.setPeriodicLocalPredictionEnabled(false);
         m_hasCurrentThickness = false;
         updateSelectedModelInfo();
+        restoreFootprintDisplay();
         applyModelVisibilityOverrides();
         updateTrajectoryPreviewVisibility();
         m_context.selectionModel().selectSceneObject(
@@ -3366,6 +4118,60 @@ namespace robot_qt_viewer
             .arg(m_session.modelName);
         refreshViewModel();
         publishStateChanged();
+    }
+
+    void CoatingAnalysisModuleController::selectWorkpieceModel(const QString& modelId)
+    {
+        const QString objectId = sourceWorkpieceId(modelId);
+        selectWorkpiece(objectId, objectId != modelId);
+    }
+
+    void CoatingAnalysisModuleController::exportWorkpieceModel(const QString& modelId)
+    {
+        const QString objectId = sourceWorkpieceId(modelId);
+        const auto* object = findObject(m_context.document(), objectId);
+        if(!object || object->objectType != "workpiece") { return; }
+        const bool exportRefined = modelId != objectId;
+        const auto refined = exportRefined ? refinedWorkpiece(objectId) : nullptr;
+        if(exportRefined && !refined) { return; }
+
+        const auto sourcePath = simulation_project::AssetResolver::resolveProjectPath(
+            makeResolveContext(m_context.projectSession()), object->sourcePath);
+        const QString sourceFile = QString::fromStdWString(sourcePath.wstring());
+        const auto name = object->name;
+        const auto visualScale = static_cast<float>(object->visualScale);
+        const QFileInfo sourceInfo(sourceFile);
+        QFileDialog dialog(&m_panel, coatingAnalysisTranslate(m_languageCode, QStringLiteral("Export Model...")),
+            sourceInfo.absolutePath(), QStringLiteral("STL (*.stl)"));
+        dialog.setAcceptMode(QFileDialog::AcceptSave);
+        dialog.setDefaultSuffix(QStringLiteral("stl"));
+        dialog.selectFile(sourceInfo.completeBaseName() +
+            (exportRefined ? QStringLiteral("_refined.stl") : QStringLiteral("_original.stl")));
+        if(dialog.exec() != QDialog::Accepted || dialog.selectedFiles().isEmpty()) { return; }
+        const QString path = dialog.selectedFiles().front();
+
+        try {
+            if(refined) {
+                PaintingAnalysisMeshAdapter::writeBinaryStl(
+                    path, refined->mesh.workpiece, refined->worldFromModel.inverse());
+            } else {
+                std::string loadError;
+                const auto model = assetcore::AssetManager::instance().tryLoadModel(
+                    sourcePath.generic_u8string(), visualScale, &loadError);
+                if(!model) {
+                    throw std::runtime_error(loadError.empty() ? "Failed to load the workpiece mesh." : loadError);
+                }
+                const auto mesh = PaintingAnalysisMeshAdapter::build(*model, name, sourcePath.generic_u8string());
+                PaintingAnalysisMeshAdapter::writeBinaryStl(path, mesh.workpiece);
+            }
+            m_status = coatingAnalysisTranslate(m_languageCode,
+                QStringLiteral("Exported model to %1")).arg(path);
+        } catch(const std::exception& error) {
+            m_status = coatingAnalysisTranslate(m_languageCode,
+                QStringLiteral("Model export failed: %1")).arg(QString::fromStdString(error.what()));
+        }
+        refreshViewModel();
+        emit statusMessageRequested(m_status, 5000);
     }
 
     void CoatingAnalysisModuleController::selectWorkpieceFromTree(const QString& objectId)
@@ -3403,10 +4209,19 @@ namespace robot_qt_viewer
 
     void CoatingAnalysisModuleController::updateSelectedModelInfo()
     {
+        m_session.modelInfo = CoatingAnalysisModelInfo();
         const simulation_project::SceneObjectDesc* object =
             findObject(m_context.document(), m_session.objectId);
         if(object == nullptr) {
             return;
+        }
+        m_session.modelName = QString::fromStdString(object->name.empty() ? object->id : object->name);
+        m_session.sourcePath = QString::fromStdString(object->sourcePath);
+        if(m_session.useRefinedMesh) {
+            if(const auto refined = refinedWorkpiece(m_session.objectId)) {
+                m_session.modelInfo = refined->modelInfo;
+                return;
+            }
         }
         const std::filesystem::path sourcePath = simulation_project::AssetResolver::resolveProjectPath(
             makeResolveContext(m_context.projectSession()),
@@ -3467,7 +4282,15 @@ namespace robot_qt_viewer
 
     void CoatingAnalysisModuleController::clearSession()
     {
+        if(!m_session.objectId.isEmpty()) {
+            if(auto* services = m_context.visualizationViewport()) {
+                services->clearSurfaceScalarOverlay(m_session.objectId);
+                services->clearCoatingPredictionModel(m_session.objectId);
+            }
+        }
+        resetFootprintRemesh();
         m_hasSharedPlanningInput = false;
+        m_loadedProjectTrajectoryId.clear();
         m_predictionJob->cancel();
         m_reproductionJob->cancel();
         if(simulationActive()) {
@@ -3494,9 +4317,6 @@ namespace robot_qt_viewer
         if(IRobotQtViewerVisualizationViewportPort* services = m_context.visualizationViewport()) {
             services->setSurfaceScalarProbeEnabled(false, QString());
             services->setCoatingTrajectoryPreview({}, false);
-            if(m_session.hasResult) {
-                services->clearSurfaceScalarOverlay(m_session.objectId);
-            }
         }
         m_session.clear();
         m_reproductionWorkpiece = sprayworkpiece::WorkpieceModel();
@@ -3519,12 +4339,22 @@ namespace robot_qt_viewer
         publishStateChanged();
     }
 
+    void CoatingAnalysisModuleController::updateWorkpieceView()
+    {
+        if(m_active) {
+            if(auto* services = m_context.visualizationViewport()) {
+                const bool enabled = m_workpieceViewRequested && usesPredictionGeometryMode();
+                services->setCoatingWorkpieceView(enabled ? m_session.objectId : QString());
+            }
+        }
+    }
+
     void CoatingAnalysisModuleController::applyVisualizationState()
     {
-        IRobotQtViewerVisualizationViewportPort* services = m_context.visualizationViewport();
-        if(services == nullptr) {
+        if(m_context.visualizationViewport() == nullptr) {
             return;
         }
+        updateWorkpieceView();
         applyModelVisibilityOverrides();
         updateTrajectoryPreviewVisibility();
     }
@@ -3535,21 +4365,88 @@ namespace robot_qt_viewer
         if(services == nullptr) {
             return;
         }
+        const bool showTcpPoints = usesPredictionGeometryMode() && m_session.showTcpPoints;
         const bool visible = m_active && !m_session.waypoints.empty()
-            && (m_session.showTrajectory || m_session.showSprayPoints);
-        if(visible && !services->setCoatingTrajectoryPreviewVisible(
-                true,
-                m_session.showTrajectory,
-                m_session.showSprayPoints)) {
+            && (m_session.showTrajectory || m_session.showSprayPoints || showTcpPoints);
+        if(!services->setCoatingTrajectoryPreviewVisible(
+               visible, m_session.showTrajectory, m_session.showSprayPoints, showTcpPoints)
+           && visible) {
             submitTrajectoryPreview();
-            return;
         }
-        if(!visible) {
-            services->setCoatingTrajectoryPreviewVisible(
-                false,
-                m_session.showTrajectory,
-                m_session.showSprayPoints);
+    }
+
+    void CoatingAnalysisModuleController::retimeTrajectory(
+        spraytrajectory::SprayTrajectory& trajectory, bool useNozzleExit) const
+    {
+        const Eigen::Vector3d localOffset = m_panel.sprayPointOffsetMeters() * m_panel.tcpOffsetDirectionLocal();
+        constexpr double rotationSpeedRadiansPerSecond = 1.5;
+        double speed = m_panel.speedOptimizationOptions().referenceSpeedMetersPerSecond;
+        double elapsed = 0.0;
+        Eigen::Vector3d previousPosition = Eigen::Vector3d::Zero();
+        Eigen::Quaterniond previousRotation = Eigen::Quaterniond::Identity();
+        std::size_t pointCount = 0;
+        for(const auto& segment : trajectory.segments) {
+            pointCount += segment.points.size();
         }
+        auto& cartesianPoints = trajectory.baseCartesianTrajectory.points;
+        const bool matchingCartesianPoints = cartesianPoints.size() == pointCount;
+        std::size_t index = 0;
+        for(auto& segment : trajectory.segments) {
+            for(auto& point : segment.points) {
+                if(std::isfinite(point.velocity) && point.velocity > 1.0e-6) {
+                    speed = point.velocity;
+                }
+                const Eigen::Vector3d position = useNozzleExit
+                    ? tcpPositionFromSprayPoint(point.tcpPose, localOffset)
+                    : Eigen::Vector3d(point.tcpPose.translation());
+                const Eigen::Quaterniond rotation(point.tcpPose.linear());
+                if(index > 0) {
+                    const double distance = (position - previousPosition).norm();
+                    elapsed += distance > 1.0e-12 ? distance / speed :
+                        previousRotation.angularDistance(rotation) / rotationSpeedRadiansPerSecond;
+                }
+                point.time = elapsed;
+                if(matchingCartesianPoints) {
+                    cartesianPoints[index].time = elapsed;
+                }
+                previousPosition = position;
+                previousRotation = rotation;
+                ++index;
+            }
+        }
+    }
+
+    void CoatingAnalysisModuleController::rebuildTrajectoryTiming(std::size_t warningCount)
+    {
+        if(usesPredictionGeometryMode()) {
+            retimeTrajectory(m_session.trajectory);
+        }
+        m_session.waypoints = m_session.trajectory.flattenedPoints();
+        m_session.trajectoryInfo = makeTrajectoryInfo(m_session.trajectory, warningCount);
+        m_treePanel.setWaypoints(&m_session.waypoints);
+    }
+
+    spraytrajectory::SprayTrajectory CoatingAnalysisModuleController::trajectoryForPrediction(
+        spraythickness::ThicknessPredictionOptions& options) const
+    {
+        m_panel.configureTrajectorySampling(options);
+        auto trajectory = m_session.trajectory;
+        const Eigen::Vector3d localOffset = m_panel.sprayPointOffsetMeters() * m_panel.tcpOffsetDirectionLocal();
+        if(options.trajectorySamplingMode == spraythickness::TrajectorySamplingMode::ResampleByTimeStep
+           && options.kinematicMode != spraytrajectory::TrajectoryKinematicMode::IdealLinear) {
+            retimeTrajectory(trajectory, false);
+            options.nozzleExitOffsetLocal = localOffset;
+            return trajectory;
+        }
+        for(auto& segment : trajectory.segments) {
+            for(auto& point : segment.points) {
+                point.tcpPose.translation() = tcpPositionFromSprayPoint(point.tcpPose, localOffset);
+            }
+        }
+        for(auto& point : trajectory.baseCartesianTrajectory.points) {
+            point.tcpPose.translation() = tcpPositionFromSprayPoint(point.tcpPose, localOffset);
+        }
+        return trajectory;
     }
 
     void CoatingAnalysisModuleController::submitTrajectoryPreview()
@@ -3565,22 +4462,36 @@ namespace robot_qt_viewer
         }
         std::vector<CoatingTrajectoryPreviewPoint> previewPoints;
         previewPoints.reserve(totalPointCount);
+        const bool predictionMode = usesPredictionGeometryMode();
+        const bool hasSurfaceTargets = predictionMode && m_session.surfaceTargets.size() == totalPointCount;
+        const Eigen::Vector3d localOffset = m_panel.sprayPointOffsetMeters() * m_panel.tcpOffsetDirectionLocal();
+        Eigen::Vector3d localSprayAxis = Eigen::Vector3d::UnitX();
+        if(predictionMode) {
+            localSprayAxis = m_panel.sprayDirectionLocal();
+        } else if(simulationActive()) {
+            localSprayAxis = Eigen::Vector3d::UnitZ();
+        }
         for(const spraytrajectory::SpraySegment& segment : m_session.trajectory.segments) {
             bool startsNewSegment = true;
             for(std::size_t pointIndex = 0; pointIndex < segment.points.size();
                 ++pointIndex) {
                 const spraytrajectory::SprayPathPoint& point = segment.points[pointIndex];
-                const Eigen::Vector3d position = point.tcpPose.translation();
+                const Eigen::Vector3d sourcePosition = hasSurfaceTargets
+                    ? m_session.surfaceTargets[previewPoints.size()].value_or(point.tcpPose.translation())
+                    : point.tcpPose.translation();
                 const Eigen::Matrix3d& rotation = point.tcpPose.linear();
-                // Simulation trajectories define the nozzle along local +Z;
-                // legacy imported trajectories retain the original +X axis.
-                const Eigen::Vector3d direction = rotation *
-                    (simulationActive() ? Eigen::Vector3d::UnitZ()
-                                         : Eigen::Vector3d::UnitX());
+                const Eigen::Vector3d direction = rotation * localSprayAxis;
                 CoatingTrajectoryPreviewPoint previewPoint;
-                previewPoint.positionX = position.x();
-                previewPoint.positionY = position.y();
-                previewPoint.positionZ = position.z();
+                if(predictionMode) {
+                    const Eigen::Vector3d tcp = tcpPositionFromSprayPoint(point.tcpPose, localOffset);
+                    previewPoint.hasTcpPoint = true;
+                    previewPoint.tcpPointX = tcp.x();
+                    previewPoint.tcpPointY = tcp.y();
+                    previewPoint.tcpPointZ = tcp.z();
+                }
+                previewPoint.positionX = sourcePosition.x();
+                previewPoint.positionY = sourcePosition.y();
+                previewPoint.positionZ = sourcePosition.z();
                 previewPoint.directionX = direction.x();
                 previewPoint.directionY = direction.y();
                 previewPoint.directionZ = direction.z();
@@ -3602,12 +4513,14 @@ namespace robot_qt_viewer
                 startsNewSegment = false;
             }
         }
+        const bool showTcpPoints = predictionMode && m_session.showTcpPoints;
         services->setCoatingTrajectoryPreview(
             previewPoints,
             m_active && !previewPoints.empty()
-                && (m_session.showTrajectory || m_session.showSprayPoints),
+                && (m_session.showTrajectory || m_session.showSprayPoints || showTcpPoints),
             m_session.showTrajectory,
-            m_session.showSprayPoints);
+            m_session.showSprayPoints,
+            showTcpPoints);
     }
 
     void CoatingAnalysisModuleController::applyOverlayAfterReload()
@@ -3697,6 +4610,7 @@ namespace robot_qt_viewer
 
     void CoatingAnalysisModuleController::refreshViewModel()
     {
+        updateWorkpieceView();
         CoatingAnalysisViewModel viewModel;
         for(const simulation_project::SceneObjectDesc& object : m_context.document().objects) {
             if(object.objectType != "workpiece") {
@@ -3706,13 +4620,26 @@ namespace robot_qt_viewer
             item.id = QString::fromStdString(object.id);
             item.name = QString::fromStdString(
                 object.name.empty() ? object.id : object.name);
-            viewModel.workpieces.push_back(std::move(item));
+            viewModel.workpieces.push_back(item);
+            if(const auto refined = refinedWorkpiece(item.id)) {
+                viewModel.workpieces.push_back({refined->modelId,
+                    coatingAnalysisTranslate(m_languageCode, QStringLiteral("%1 (Refined)")).arg(item.name)});
+            }
         }
-        viewModel.selectedWorkpieceId = m_session.objectId;
+        const auto refined = refinedWorkpiece(m_session.objectId);
+        const bool useRefined = m_session.useRefinedMesh && refined;
+        viewModel.selectedWorkpieceId = useRefined ? refined->modelId : m_session.objectId;
+        viewModel.projectTrajectories = m_projectTrajectories;
+        viewModel.projectTrajectoryId = m_loadedProjectTrajectoryId;
+        viewModel.workpieceView = m_workpieceViewRequested;
         viewModel.hasModel = !m_session.objectId.isEmpty();
         viewModel.modelName = viewModel.hasModel
             ? m_session.modelName
             : QStringLiteral("No model loaded");
+        if(useRefined) {
+            viewModel.modelName = coatingAnalysisTranslate(m_languageCode,
+                QStringLiteral("%1 (Refined)")).arg(viewModel.modelName);
+        }
         viewModel.modelPath = m_session.sourcePath;
         viewModel.hasTrajectory = !m_session.trajectory.empty();
         viewModel.trajectoryName = viewModel.hasTrajectory
@@ -3722,6 +4649,17 @@ namespace robot_qt_viewer
         viewModel.status = m_status;
         viewModel.hasResult = m_session.hasResult;
         viewModel.predictionRunning = anyPredictionRunning();
+        viewModel.footprintRemeshRunning = static_cast<bool>(m_footprintJob);
+        viewModel.footprintRemeshStatus = m_footprintStatus;
+        if(refined) {
+            const auto& report = refined->report;
+            const auto summary = m_languageCode.startsWith(QStringLiteral("zh"))
+                ? QStringLiteral("面数 %1 → %2 | 喷斑最少 %3 / 平均 %4 个三角形 | 最小角中位数 %5°")
+                : QStringLiteral("Faces %1 → %2 | Footprint minimum %3 / mean %4 | Median minimum angle %5°");
+            viewModel.footprintRemeshSummary = summary.arg(static_cast<qulonglong>(report.inputTriangleCount))
+                .arg(static_cast<qulonglong>(report.outputTriangleCount)).arg(report.verifiedMinTrianglesInFootprint)
+                .arg(report.verifiedMeanTrianglesInFootprint, 0, 'f', 1).arg(report.minAngleDegreesMedian, 0, 'f', 1);
+        }
         viewModel.localMode = m_panel.periodicLocalPredictionEnabled();
         viewModel.axisymmetricProfileMode =
             m_panel.axisymmetricProfilePredictionEnabled();
@@ -3785,6 +4723,16 @@ namespace robot_qt_viewer
         viewModel.canExportReproduction = reproductionActive()
             && m_session.hasReproductionResult;
         viewModel.reproductionDetails = m_reproductionStatus;
+        viewModel.canRunSpeedOptimization = viewModel.hasModel && viewModel.hasTrajectory
+            && !simulationActive() && !reproductionActive();
+        viewModel.canRestoreOriginalSpeeds = m_session.hasOriginalTrajectory
+            && !simulationActive() && !reproductionActive();
+        viewModel.canExportSpeedOptimization = m_session.hasSpeedOptimizationResult
+            && !simulationActive() && !reproductionActive();
+        viewModel.detectedSprayPassCount = static_cast<int>(
+            sprayoptimization::SprayTrajectoryOptimizer::countContinuousSprayPasses(
+                m_session.hasOriginalTrajectory ? m_session.originalTrajectory : m_session.trajectory));
+        viewModel.speedOptimizationDetails = m_speedOptimizationStatus;
         if(simulationActive() || reproductionActive()) {
             viewModel.canStartPrediction = false;
         }
@@ -3809,24 +4757,30 @@ namespace robot_qt_viewer
         CoatingAnalysisTreeView treeView;
         treeView.trajectoryName = m_session.trajectoryName;
         treeView.trajectoryInfo = m_session.trajectoryInfo;
+        treeView.projectTrajectories = m_projectTrajectories;
+        treeView.projectTrajectoryId = m_loadedProjectTrajectoryId;
         treeView.workpieces = viewModel.workpieces;
-        treeView.selectedWorkpieceId = m_session.objectId;
+        treeView.selectedWorkpieceId = viewModel.selectedWorkpieceId;
         treeView.showModel = m_session.showModel;
         treeView.hasThickness = m_session.hasResult;
         if(m_session.hasResult) {
             treeView.thicknessMetrics = m_session.prediction.metrics;
         }
         for(const CoatingAnalysisWorkpieceItem& item : viewModel.workpieces) {
-            const bool visible = m_modelVisibility.contains(item.id)
-                ? m_modelVisibility.value(item.id)
-                : (item.id == m_session.objectId && m_session.showModel);
-            treeView.modelVisibility.insert(item.id, visible);
+            const QString objectId = sourceWorkpieceId(item.id);
+            const bool selectedObject = objectId == m_session.objectId;
+            const bool displayedVariant = selectedObject
+                ? item.id == viewModel.selectedWorkpieceId : item.id == objectId;
+            if(displayedVariant) {
+                treeView.modelVisibility.insert(item.id,
+                    m_modelVisibility.value(objectId, selectedObject && m_session.showModel));
+            }
         }
         m_treePanel.applyTreeView(treeView);
 
         CoatingAnalysisInfoView infoView;
         infoView.hasModel = viewModel.hasModel;
-        infoView.modelName = m_session.modelName;
+        infoView.modelName = viewModel.modelName;
         infoView.modelPath = m_session.sourcePath;
         infoView.modelInfo = m_session.modelInfo;
         infoView.hasTrajectory = viewModel.hasTrajectory;
@@ -3860,6 +4814,8 @@ namespace robot_qt_viewer
         visibilityView.showModel = m_session.showModel;
         visibilityView.showTrajectory = m_session.showTrajectory;
         visibilityView.showSprayPoints = m_session.showSprayPoints;
+        visibilityView.hasTcpPoints = usesPredictionGeometryMode();
+        visibilityView.showTcpPoints = m_session.showTcpPoints;
         visibilityView.showThickness = m_session.showThickness;
         visibilityView.thicknessPickEnabled = m_session.thicknessPickEnabled;
         m_visibilityBar.applyVisibility(visibilityView);
@@ -3902,11 +4858,12 @@ namespace robot_qt_viewer
     }
 
     void CoatingAnalysisModuleController::handleModelVisibilityToggleRequested(
-        const QString& objectId)
+        const QString& modelId)
     {
-        if(objectId.isEmpty()) {
+        if(modelId.isEmpty()) {
             return;
         }
+        const QString objectId = sourceWorkpieceId(modelId);
         const bool defaultVisible =
             objectId == m_session.objectId && m_session.showModel;
         const bool current = m_modelVisibility.contains(objectId)
@@ -3925,11 +4882,6 @@ namespace robot_qt_viewer
             ? QStringLiteral("Model shown: %1").arg(name)
             : QStringLiteral("Model hidden: %1").arg(name);
         refreshViewModel();
-    }
-
-    void CoatingAnalysisModuleController::handleModelSetAsWorkpiece(const QString& objectId)
-    {
-        selectWorkpiece(objectId);
     }
 
     void CoatingAnalysisModuleController::handleThicknessClearRequested()

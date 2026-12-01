@@ -1,11 +1,30 @@
 #include <SprayThicknessPrediction/ThicknessPrediction.h>
+#include <SprayTrajectoryCore/FanucKinematics/FanucTrajectoryInterpolator.h>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 
 namespace spraythickness
 {
+    std::vector<spraytrajectory::SprayTrajectorySample> makeThicknessTrajectorySamples(
+        const spraytrajectory::SprayTrajectory& trajectory,
+        const ThicknessPredictionOptions& options)
+    {
+        if(options.trajectorySamplingMode == TrajectorySamplingMode::ResampleByTimeStep
+           && options.kinematicMode == spraytrajectory::TrajectoryKinematicMode::IdealLinear
+           && (!std::isfinite(options.timeStep) || options.timeStep <= 0.0)) {
+            throw std::invalid_argument("Time-step trajectory resampling requires a positive finite time step.");
+        }
+        auto samples = options.trajectorySamplingMode == TrajectorySamplingMode::OriginalPoints
+            ? spraytrajectory::SprayTrajectorySampler::originalSamples(trajectory)
+            : spraytrajectory::SprayTrajectorySampler::sample(
+                trajectory, options.timeStep, options.kinematicMode, options.fanucProfile, options.cntV2);
+        spraytrajectory::applyNozzleExitOffset(samples, options.nozzleExitOffsetLocal);
+        return samples;
+    }
+
     const char* thicknessModelId(ThicknessModelKind model)
     {
         switch(model) {
@@ -110,17 +129,14 @@ namespace spraythickness
             return result;
         }
 
-        if (options.trajectorySamplingMode == TrajectorySamplingMode::ResampleByTimeStep
-            && options.timeStep <= 0.0)
-        {
-            result.warnings.push_back("Thickness prediction timeStep must be positive.");
+        std::vector<spraytrajectory::SprayTrajectorySample> samples;
+        try {
+            samples = makeThicknessTrajectorySamples(trajectory, options);
+        } catch(const std::exception& error) {
+            result.warnings.push_back(error.what());
             result.metrics = ThicknessMetricsCalculator::calculate(result.field, options);
             return result;
         }
-
-        const auto samples = options.trajectorySamplingMode == TrajectorySamplingMode::OriginalPoints
-            ? spraytrajectory::SprayTrajectorySampler::originalSamples(trajectory)
-            : spraytrajectory::SprayTrajectorySampler::sample(trajectory, options.timeStep);
 
         if (samples.empty())
         {

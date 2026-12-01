@@ -1,3 +1,4 @@
+#include "RwsRemoteFeatureBridge.h"
 #include "RwsPythonBridge.h"
 
 #include "RobotViewport.h"
@@ -339,6 +340,25 @@ void RwsPythonBridge::write(const QString& path, const QJsonObject& object)
 }
 QJsonObject RwsPythonBridge::execute(const QJsonObject& request)
 {
+    const QString requestedOp = request.value("op").toString();
+    const QString upstreamJob = request.value("job_id").toString();
+    const QStringList upstreamOnly{ "clear_tcp_trace", "hide_trajectory", "show_trajectory", "preview_trajectory",
+        "preview_trajectory_barrier", "set_tcp_trace_visible", "set_trajectory_interpolation",
+        "set_virtual_baffles_visible", "tcp_trace_state" };
+    if(request.value("backend").toString() == "native" || upstreamJob.startsWith("native:") ||
+        upstreamOnly.contains(requestedOp)) {
+        if(!remoteFeatures_) remoteFeatures_ = std::make_unique<RwsRemoteFeatureBridge>(viewport_, directory_, session_, this);
+        remoteFeatures_->setUserFrame = setUserFrame;
+        remoteFeatures_->commitSceneChanges = commitSceneChanges;
+        remoteFeatures_->commitTrajectoryVisibility = commitTrajectoryVisibility;
+        auto forwarded = request;
+        if(upstreamJob.startsWith("native:")) forwarded["job_id"] = upstreamJob.mid(7);
+        auto result = remoteFeatures_->execute(forwarded);
+        const auto job = result.value("job_id").toString();
+        if(!job.isEmpty()) result["job_id"] = "native:" + job;
+        return result;
+    }
+
     if(request.value("op").toString().startsWith("planning_")) return executePlanning(request);
     auto* scene = viewport_->m_scene.get();
     if(!scene) throw std::runtime_error("No scene loaded");

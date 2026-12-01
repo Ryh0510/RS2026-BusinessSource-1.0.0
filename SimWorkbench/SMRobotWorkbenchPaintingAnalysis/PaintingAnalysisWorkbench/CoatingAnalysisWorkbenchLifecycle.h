@@ -33,6 +33,7 @@ namespace robot_qt_viewer
         std::function<void(QWidget*)> bindLegendOverlay;
         std::function<void(QWidget*)> installLeftPanel;
         std::function<void(CoatingAnalysisModuleController&)> bindViewportInteractions;
+        std::function<void(const QString&)> showSpeedOptimizationOutput;
     };
 
     class CoatingAnalysisWorkbenchLifecycle final : public IRobotQtViewerWorkbenchLifecycle
@@ -56,6 +57,7 @@ namespace robot_qt_viewer
         CoatingAnalysisModuleController& m_controller;
     };
 
+    QString passSpeedOptimizationWorkbenchId();
     bool registerPaintingAnalysisWorkbenchContribution(
         RobotQtViewerWorkbenchPackageRegistry& catalog);
     RobotQtViewerWorkbenchRuntimeContributionFactoryDesc
@@ -66,5 +68,8 @@ namespace robot_qt_viewer
             QObject& overlayRoot);
     RobotQtViewerWorkbenchRuntimeContributionFactoryDesc
         makeOwnedPaintingAnalysisWorkbenchRuntimeContributionFactory(
+            PaintingAnalysisWorkbenchComposition composition);
+    std::vector<RobotQtViewerWorkbenchRuntimeContributionFactoryDesc>
+        makeOwnedPaintingAnalysisWorkbenchRuntimeContributionFactories(
             PaintingAnalysisWorkbenchComposition composition);
 }

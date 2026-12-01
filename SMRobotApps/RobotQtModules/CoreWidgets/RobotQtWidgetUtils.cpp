@@ -6,6 +6,7 @@
 #include <QComboBox>
 #include <QCompleter>
 #include <QDialogButtonBox>
+#include <QDockWidget>
 #include <QEvent>
 #include <QFormLayout>
 #include <QFontMetrics>
@@ -17,13 +18,31 @@
 #include <QList>
 #include <QListWidget>
 #include <QListWidgetItem>
+#include <QMainWindow>
 #include <QPointer>
 #include <QPushButton>
 #include <QScreen>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QSizePolicy>
 
 namespace robot_qt_viewer
 {
+    void widenDockForScrollContents(QMainWindow& window, QDockWidget& dock, const QScrollArea& scroll)
+    {
+        auto* content = scroll.widget();
+        if(content == nullptr || dock.isHidden() || dock.isFloating()) return;
+
+        if(auto* layout = content->layout()) layout->activate();
+        const int contentWidth = qMax(content->minimumWidth(), content->minimumSizeHint().width());
+        const int dockPadding = qMax(0, dock.width() - scroll.width());
+        const int scrollPadding = 2 * scroll.frameWidth() + scroll.verticalScrollBar()->sizeHint().width();
+        const int requiredWidth = contentWidth + dockPadding + scrollPadding;
+        if(dock.width() < requiredWidth) {
+            window.resizeDocks({&dock}, {requiredWidth}, Qt::Horizontal);
+        }
+    }
+
     namespace
     {
         const char* actionRoleName(UiActionRole role)

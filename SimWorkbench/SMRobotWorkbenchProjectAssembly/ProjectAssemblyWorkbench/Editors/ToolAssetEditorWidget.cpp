@@ -1,3 +1,4 @@
+#include "ToolTcpFrames.h"
 #include "ToolAssetEditorWidget.h"
 
 #include "RobotQtWidgetUtils.h"
@@ -61,6 +62,8 @@ namespace
     simulation_project::TransformDesc assetTcpTransform(
         const simulation_project::AttachmentAssetDesc& asset)
     {
+        const auto tcp = robot_qt_viewer::activeTcp(asset.functionalFrames);
+        if(tcp != asset.functionalFrames.end()) return tcp->assetMountToFrame;
         for(const simulation_project::AttachmentFunctionalFrameDesc& frame : asset.functionalFrames) {
             if(frame.primary || frame.frameType == "tcp") {
                 return frame.assetMountToFrame;
@@ -451,16 +454,14 @@ simulation_project::AttachmentAssetDesc ToolAssetEditorWidget::collectUiAsset() 
     tcpFrame.frameType = cameraAsset ? "optical" : "tcp";
     tcpFrame.assetMountToFrame = functionalFrameTransform;
     tcpFrame.primary = true;
-    value.functionalFrames.erase(
-        std::remove_if(
-            value.functionalFrames.begin(),
-            value.functionalFrames.end(),
-            [&](const simulation_project::AttachmentFunctionalFrameDesc& frame) {
-                return frame.primary || frame.frameType == "tcp" ||
-                    frame.frameType == "optical";
-            }),
-        value.functionalFrames.end());
-    value.functionalFrames.push_back(tcpFrame);
+    auto existing = robot_qt_viewer::activeTcp(value.functionalFrames);
+    if(!cameraAsset && existing != value.functionalFrames.end()) {
+        existing->assetMountToFrame = functionalFrameTransform;
+    } else {
+        value.functionalFrames.erase(std::remove_if(value.functionalFrames.begin(), value.functionalFrames.end(),
+            [&](const auto& f){ return cameraAsset ? (f.primary || f.frameType == "tcp" || f.frameType == "optical") : f.frameType == "optical"; }), value.functionalFrames.end());
+        value.functionalFrames.push_back(tcpFrame);
+    }
     if(cameraAsset) {
         value.hasSensorIntrinsics = true;
         value.sensorIntrinsics.model = "pinhole";

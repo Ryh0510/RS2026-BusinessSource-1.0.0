@@ -115,6 +115,9 @@ namespace spraytrajectory
 
             std::array<double, kPointColumnCount> values{};
             for(std::size_t column = 0; column < values.size(); ++column) {
+                if(options.ignorePointTimestamps && column == 9) {
+                    continue;
+                }
                 if(!parseFiniteDouble(tokens[column], values[column])) {
                     return failure(lineNumber,
                         "column " + std::to_string(column + 1)
@@ -146,6 +149,8 @@ namespace spraytrajectory
             point.acceleration = values[8]
                 * options.accelerationScaleToMetersPerSecondSquared;
             point.pointType = SprayPathPointType::Regular;
+            if(values[10] == 1.0 || values[10] == 2.0)
+                point.sourcePointRole = static_cast<int>(values[10]);
             segment.points.push_back(std::move(point));
 
             previousTime = timestamp;

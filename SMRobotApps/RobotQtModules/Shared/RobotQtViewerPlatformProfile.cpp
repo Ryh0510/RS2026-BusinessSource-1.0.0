@@ -136,8 +136,8 @@ namespace robot_qt_viewer
                 file.write(QJsonDocument(object).toJson(QJsonDocument::Indented)) < 0 ||
                 !file.commit()) {
                 if(errorMessage != nullptr) {
-                    *errorMessage = QStringLiteral("Cannot save %1: %2")
-                        .arg(description, file.fileName());
+                    *errorMessage = QStringLiteral("Cannot save %1: %2 (%3)")
+                        .arg(description, file.fileName(), file.errorString());
                 }
                 return false;
             }

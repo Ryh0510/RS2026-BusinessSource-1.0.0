@@ -9,6 +9,8 @@
 #include <QMenu>
 #include <QSize>
 #include <QSizePolicy>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QStyle>
 #include <QToolBar>
 #include <QToolButton>
@@ -87,7 +89,8 @@ namespace
         if(actionId == QStringLiteral("motionWorkbench")) {
             return QStringLiteral(":/RobotQtViewer/icons/ribbon/motion_workbench.png");
         }
-        if(actionId == QStringLiteral("robotRunWorkbench")) {
+        if(actionId == QStringLiteral("robotRunWorkbench") ||
+            actionId == QStringLiteral("nativeProgramRunWorkbench")) {
             return QStringLiteral(":/RobotQtViewer/icons/ribbon/motion_workbench.png");
         }
         if(actionId == QStringLiteral("toolSetupWorkbench")) {
@@ -99,7 +102,8 @@ namespace
         if(actionId == QStringLiteral("collisionWorkbench")) {
             return QStringLiteral(":/RobotQtViewer/icons/ribbon/collision_workbench.png");
         }
-        if(actionId == QStringLiteral("collisionConfigWorkbench")) {
+        if(actionId == QStringLiteral("collisionConfigWorkbench") ||
+            actionId == QStringLiteral("collisionOptimizationWorkbench")) {
             return QStringLiteral(":/RobotQtViewer/icons/ribbon/collision_workbench.png");
         }
         if(actionId == QStringLiteral("trajectoryPlanningWorkbench") ||
@@ -115,7 +119,8 @@ namespace
         if(actionId == QStringLiteral("calibrationTranslationWorkbench")) {
             return QStringLiteral(":/RobotQtViewer/icons/ribbon/Translation.png");
         }
-        if(actionId == QStringLiteral("coatingAnalysisWorkbench")) {
+        if(actionId == QStringLiteral("coatingAnalysisWorkbench") ||
+            actionId == QStringLiteral("passSpeedOptimizationWorkbench")) {
             return QStringLiteral(":/RobotQtViewer/icons/ribbon/coating_analysis_workbench.png");
         }
         if(actionId == QStringLiteral("trajectoryOptimizationWorkbench")) {
@@ -314,7 +319,17 @@ namespace robot_qt_viewer
         }
 
         groupsLayout->addStretch(1);
-        m_toolbar->addWidget(ribbonSurface);
+        auto* scroll = new QScrollArea(m_toolbar);
+        scroll->setObjectName(QStringLiteral("RobotQtViewerRibbonScroll"));
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setWidgetResizable(true);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        scroll->setMinimumWidth(0);
+        scroll->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        scroll->setWidget(ribbonSurface);
+        scroll->setFixedHeight(ribbonSurface->sizeHint().height() + scroll->horizontalScrollBar()->sizeHint().height());
+        m_toolbar->addWidget(scroll);
     }
 
     void RobotQtViewerToolbarController::assignIcon(

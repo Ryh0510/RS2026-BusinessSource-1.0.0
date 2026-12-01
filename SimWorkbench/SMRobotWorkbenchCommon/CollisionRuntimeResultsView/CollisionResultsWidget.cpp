@@ -1,3 +1,5 @@
+#include "RoboguideCommunicationDialog.h"
+#include <QPushButton>
 #include "CollisionResultsWidget.h"
 
 #include "CollisionResultsViewModel.h"
@@ -295,6 +297,10 @@ CollisionResultsWidget::CollisionResultsWidget(QWidget* parent)
     configureSummaryTable(m_summaryTable);
     resultSummaryLayout->addWidget(m_detailsTitle);
     resultSummaryLayout->addWidget(m_summaryTable, 1);
+    auto* roboguide = new QPushButton(tr("ROBOGUIDE 通信"), m_resultSummaryPane);
+    roboguide->setObjectName(QStringLiteral("RoboguideCommunicationButton"));
+    resultSummaryLayout->addWidget(roboguide);
+    connect(roboguide, &QPushButton::clicked, this, [this] { showRoboguideCommunicationDialog(window()); });
     m_resultSummaryPane->setMinimumWidth(500);
     m_resultSummaryPane->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
     m_splitter->addWidget(m_resultSummaryPane);

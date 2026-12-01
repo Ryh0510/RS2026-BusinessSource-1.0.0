@@ -18,6 +18,10 @@ set(SOURCES
     CoatingAnalysisWorkbenchLifecycle.h
     CoatingAnalysisPanel.cpp
     CoatingAnalysisPanel.h
+    CoatingProjectTrajectory.cpp
+    CoatingProjectTrajectory.h
+    CoatingSpeedExport.cpp
+    CoatingSpeedExport.h
     CoatingAnalysisSession.h
     CoatingAnalysisTreeModel.cpp
     CoatingAnalysisTreeModel.h
@@ -74,17 +78,21 @@ target_include_directories(${TARGET_NAME}
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         $<INSTALL_INTERFACE:${PACKAGE_NAME}/include/${TARGET_NAME}>
+    PRIVATE ${PROJECT_SOURCE_DIR}/SMRobotApps/RobotViewerCore
 )
 
 
 target_link_libraries(${TARGET_NAME}
     PUBLIC
+        SMRobotWorkbenchCommon::NativeRobotProgramServices
         SMRobotWorkbenchCommon::WorkbenchCommon
         SMRobotPlatform::AssetCore
         SMRobotPlatform::VisualizationSDK
         SMRobotSpray::SprayThicknessPrediction
         SMRobotSpray::SprayTrajectoryCore
+        SMRobotSpray::SprayTrajectoryOptimization
     PRIVATE
+        SMRobotMotionPlanning::ProjectMotionPlanning
         Qt5::Gui
         Qt5::Widgets
         Common::CustomLog
@@ -97,7 +105,7 @@ target_link_libraries(${TARGET_NAME}
 target_compile_features(${TARGET_NAME} PUBLIC cxx_std_17)
 
 if(MSVC)
-    target_compile_options(${TARGET_NAME} PRIVATE /utf-8)
+    target_compile_options(${TARGET_NAME} PRIVATE /utf-8 /MP3)
 endif()
 
 set_target_properties(${TARGET_NAME} PROPERTIES
@@ -110,6 +118,7 @@ set_target_properties(${TARGET_NAME} PROPERTIES
 )
 
 if(BuildTests)
+    rs2026_add_test_unit(regression/PaintingAnalysisTrajectoryImportTest)
     rs2026_add_test_unit(regression/TrajectoryOptimizationWorkbenchTest)
     rs2026_add_test_unit(regression/PaintingAnalysisMeshAdapterTest)
     rs2026_add_test_unit(regression/ThicknessUniformityAnalysisTest)

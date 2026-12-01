@@ -1,4 +1,5 @@
 #include <SprayTrajectoryCore/SprayTrajectory.h>
+#include <SprayTrajectoryCore/FanucKinematics/FanucTrajectoryInterpolator.h>
 
 #include <algorithm>
 #include <cmath>
@@ -98,11 +99,10 @@ namespace spraytrajectory
         return points;
     }
 
-    SprayTrajectorySample SprayTrajectorySampler::evaluate(
-        const SprayTrajectory& trajectory,
+    static SprayTrajectorySample evaluateSortedPoints(
+        const std::vector<SprayPathPoint>& points,
         double time)
     {
-        const auto points = trajectory.flattenedPoints();
         if (points.empty())
             return {};
 
@@ -161,13 +161,20 @@ namespace spraytrajectory
         return sample;
     }
 
+    SprayTrajectorySample SprayTrajectorySampler::evaluate(
+        const SprayTrajectory& trajectory,
+        double time)
+    {
+        return evaluateSortedPoints(trajectory.flattenedPoints(), time);
+    }
+
     std::vector<SprayTrajectorySample> SprayTrajectorySampler::sample(
         const SprayTrajectory& trajectory,
         double timeStep)
     {
         std::vector<SprayTrajectorySample> samples;
         const auto points = trajectory.flattenedPoints();
-        if (points.empty() || timeStep <= 0.0)
+        if (points.empty() || !std::isfinite(timeStep) || timeStep <= 0.0)
             return samples;
 
         const double begin = points.front().time;
@@ -188,11 +195,24 @@ namespace spraytrajectory
             {
                 break;
             }
-            samples.push_back(evaluate(trajectory, time));
+            samples.push_back(evaluateSortedPoints(points, time));
         }
 
-        samples.push_back(evaluate(trajectory, end));
+        samples.push_back(evaluateSortedPoints(points, end));
         return samples;
+    }
+
+    std::vector<SprayTrajectorySample> SprayTrajectorySampler::sample(
+        const SprayTrajectory& trajectory, double timeStep, TrajectoryKinematicMode mode,
+        const FanucKinematicProfile& profile, const FanucCntV2Options& cntV2)
+    {
+        if(mode == TrajectoryKinematicMode::CNTv1) {
+            return interpolateFanucTrajectory4ms(trajectory, profile);
+        }
+        if(mode == TrajectoryKinematicMode::CNTv2) {
+            return interpolateFanucCntV2(trajectory, cntV2);
+        }
+        return sample(trajectory, timeStep);
     }
 
     std::vector<SprayTrajectorySample> SprayTrajectorySampler::originalSamples(

@@ -43,6 +43,7 @@ namespace robot_qt_viewer
         ObjectFrame,
         ToolAttachment,
         ToolAsset,
+        ToolTcp,
         UserFrame,
         CoordinateFrame,
         Trajectory
@@ -168,6 +169,9 @@ namespace robot_qt_viewer
     bool sceneExplorerNodeSelectableForMode(
         SceneExplorerNodeKind kind,
         RobotQtViewerViewportInteractionMode mode);
+    RobotQtViewerViewportInteractionMode sceneExplorerInteractionModeForWorkbench(
+        const RobotQtViewerWorkbenchDescriptor& descriptor,
+        RobotQtViewerViewportInteractionMode viewportMode);
     bool sceneExplorerNodeHighlightedForMode(
         SceneExplorerNodeKind kind,
         RobotQtViewerViewportInteractionMode mode);

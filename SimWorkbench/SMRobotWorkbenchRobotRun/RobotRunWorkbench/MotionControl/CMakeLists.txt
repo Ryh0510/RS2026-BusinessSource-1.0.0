@@ -3,6 +3,22 @@ cmake_minimum_required(VERSION 3.20)
 set(TARGET_NAME RobotRunMotionControl)
 
 set(SOURCES
+    ../NativeRun/CoordinatedMotionController.cpp
+    ../NativeRun/NativePlacementSearchDialog.cpp
+    ../NativeRun/NativePlacementSearchDialog.h
+    ../NativeRun/NativeRunModuleController.cpp
+    ../NativeRun/NativeRunModuleController.h
+    ../NativeRun/NativeRunWidget.cpp
+    ../NativeRun/NativeRunWidget.h
+    ../NativeRun/NativeRunWorkbenchLifecycle.cpp
+    ../NativeRun/NativeRunWorkbenchLifecycle.h
+    ../NativeRun/PlacementSearchController.cpp
+    ../NativeRun/TrajectoryExportController.cpp
+    ../NativeRun/TrajectoryOptimizationController.cpp
+    ../CollisionOptimization/CollisionOptimizationDocumentAdapter.cpp
+    ../CollisionOptimization/CollisionOptimizationModuleController.cpp
+    ../CollisionOptimization/CollisionOptimizationPanel.cpp
+    ../CollisionOptimization/CollisionOptimizationWorkbenchContribution.cpp
     TrajectoryFileController.cpp
     TrajectoryPlacementController.cpp
     TrajectoryOptimizationController.cpp
@@ -24,11 +40,13 @@ add_library(SMRobotWorkbenchRobotRun::${TARGET_NAME} ALIAS ${TARGET_NAME})
 target_include_directories(${TARGET_NAME}
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../NativeRun>
         $<INSTALL_INTERFACE:${PACKAGE_NAME}/include/${TARGET_NAME}>
 )
 
 target_link_libraries(${TARGET_NAME}
     PUBLIC
+        SMRobotWorkbenchCommon::NativeRobotProgramServices
         SMRobotMotionPlanning::MotionPlanningCore
         $<BUILD_INTERFACE:RobotQtModulesShared>
         $<INSTALL_INTERFACE:SMRobotWorkbenchCommon::RobotQtModulesShared>
@@ -69,9 +87,10 @@ if(ExportPacakge${PACKAGE_NAME})
 
     foreach(header_ IN LISTS SOURCES)
         if(header_ MATCHES "\\.h$")
+            get_filename_component(_header_name "${header_}" NAME)
             configure_file(
                 ${CMAKE_CURRENT_SOURCE_DIR}/${header_}
-                ${${TARGET_NAME}_INSTALL_HEADER_STAGING_DIR}/${TARGET_NAME}/${header_}
+                ${${TARGET_NAME}_INSTALL_HEADER_STAGING_DIR}/${TARGET_NAME}/${_header_name}
                 COPYONLY)
         endif()
     endforeach()
@@ -82,4 +101,12 @@ if(ExportPacakge${PACKAGE_NAME})
         PACKAGE_NAME ${PACKAGE_NAME}
         PACKAGE_INTERFACE_HEADERS ${${TARGET_NAME}_INSTALL_HEADER_STAGING_DIR}
     )
+endif()
+
+if(MSVC)
+    target_compile_options(${TARGET_NAME} PRIVATE /utf-8 /bigobj /MP3)
+endif()
+
+if(BuildTests)
+    rs2026_add_test_unit(regression)
 endif()

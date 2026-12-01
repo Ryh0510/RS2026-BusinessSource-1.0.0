@@ -101,6 +101,17 @@ namespace robot_qt_viewer
             return intent;
         }
 
+        if(node.kind == SceneExplorerNodeKind::ToolTcp) {
+            const auto* asset = findAttachmentAssetDesc(document, node.id.toStdString());
+            const auto frameId = node.linkName.toStdString();
+            if(asset != nullptr && std::any_of(asset->functionalFrames.begin(), asset->functionalFrames.end(),
+                [&](const auto& frame) { return frame.frameType == "tcp" && frame.id == frameId; })) {
+                intent.kind = SceneSelectionIntentKind::SelectToolTcp;
+                intent.linkName = node.linkName;
+            }
+            return intent;
+        }
+
         if(node.kind == SceneExplorerNodeKind::Joint) {
             intent.kind = SceneSelectionIntentKind::SelectRobotJoint;
             intent.robotId = node.id;

@@ -3,12 +3,15 @@
 class QAbstractButton;
 class QComboBox;
 class QDialogButtonBox;
+class QDockWidget;
 class QFormLayout;
 class QGridLayout;
 class QLabel;
 class QListWidget;
 class QListWidgetItem;
+class QMainWindow;
 class QPushButton;
+class QScrollArea;
 class QString;
 class QWidget;
 
@@ -24,6 +27,7 @@ namespace robot_qt_viewer
 
     QLabel* makePanelTitle(const QString& text, QWidget* parent);
     void makeHorizontallyCompressible(QWidget* widget);
+    void widenDockForScrollContents(QMainWindow& window, QDockWidget& dock, const QScrollArea& scroll);
     void configureInspectorButton(QPushButton* button);
     void configureActionButton(QAbstractButton* button, UiActionRole role);
     void configureInspectorToggle(QAbstractButton* button);

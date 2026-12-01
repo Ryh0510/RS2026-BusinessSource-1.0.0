@@ -1748,3 +1748,44 @@ Release/Debug主程序、检查器与相关目标构建；各3项CTest、48000�
 6源码：MotionPlanningEditorWidget.cpp、MotionPlanningModuleController.cpp、RobotQtViewerViewportServicesAdapter.cpp、ProjectScene.cpp、RobotViewport.cpp和TrajectoryTransferSmokeTest/main.cpp；无新依赖/公开API/schema。Release/Debug主程序及专项构建成功，各3项data/workbenches/spray-direct回归与两配置启动检查通过。GUI验证多次平移/旋转清零递进和取消完整恢复、真实六轴URDF带挂载/TCP平移旋转的“末端链接×标定=绘制TCP”、关节样本/连续无关节样本/错误关节/不可达及恢复、主子图隔离、主场景关节不变，以及上轮20001点缩放/子图回归。截图目视核对；专用夹具非F-Aburnner全轨迹实测。6源UTF8/CRLF、任务增量diff和SHA验证通过；原宏/代码页和OMPL PDB警告仍在。
 
 新版C:/b/rs103_tests/Release/bin/RobotQtViewerrx64.exe。原build/Release/bin用户运行PID58516保留，未替换原运行目录。证据外层output/motion_transform_inspection_fix_20261130：使用说明.md、verification_final.json、source_manifest.json、task_changes.diff、before/after及两配置构建/回归/启动日志、主子图截图。未提交。
+
+
+## 2026-11-30 喷涂检查小窗中文提示乱码：完成
+
+用户截图小窗第三行乱码。根因是上轮adapter新增原始UTF8中文QStringLiteral，生产RobotQtViewer未启用/utf-8，按CP936读取；专项回归启用/utf-8所以先前截图与测试未覆盖生产编码差异。仅将两条状态提示转为Unicode转义，保持文字与样式及机器人/挂载逻辑。一个源文件两行，无新依赖/API。Release/Debug主程序构建成功，两成品二进制均验证包含正确中文UTF16；Release专项GUI回归Failures:0、启动退出0、截图目视中文正确。6轴测试夹具截图，不冒充用户原场景。源UTF8/CRLF及diff检查通过。新版C:/b/rs103_tests/Release/bin/RobotQtViewerrx64.exe，用户原build/Release/bin运行PID4328保持。证据外层output/spray_inspection_text_fix_20261130/verification.json、两配置构建日志、GUI日志/截图、任务差异。
+
+
+## 2026-11-30 远端独有功能及GUI并入（进行中）
+
+用户明确要求把已比较的远端独有功能/GUI全部接入，保留本地功能、不冲突并验证，不是整体替换。固定远端659d65e及两个已下载子模块提交；本地cfa527c含上轮字体未提交修复。用户范围授权多模块、大于50文件和必要依赖适配；仍保留现有接口和行为，禁止为编译静默关闭真实GPU/CNT/碰撞功能。基线备份外层output/remote_feature_integration_20261130/before及baseline.json。
+
+分层实现：共享喷涂数据附加CNT元数据/显式运动模式；移入道间距、喷幅重划分、逐道变速及对应涂层GUI；ROBOGUIDE独立采集/CSV/PDF和现有数字孪生并存；模型耦合/原生碰撞后端与本地固定轮廓分开选择；轨迹记录、USER绑定、程序演示/导出、联合逆解与新碰撞工作台按已有文档事件及生命周期接入。所有远端行为在被选择的新功能中保持，旧的默认时序/算法和验收保持。发现远端依赖未随仓库交付的IKGeo适配层，需先查找真实依赖，不能删除相关求解或伪造通过。
+
+验证：先领域及模块构建、远端原有单测/本地回归，再主程序Release/Debug及GUI任务生命周期/中文/新旧切换、旧功能数据和真实输入对照。每项记录“导入/接线/编译/回归/GUI/实景”状态，未测不宣称等价。计划不改预编译Core/Platform、原用户运行目录和原数据。
+
+
+## 2026-11-30 远端功能整合：服务分层与回归进展（进行中）
+
+Release已构建并运行，新旧工作台17次切换、详情与涂层树隔离、原喷涂主/子图、FANUC、主题/高DPI及新程序面板回归通过。原固定轮廓、MoveL、GA/APF/CDF关键源码SHA与任务起点一致。原生GA选择使用连续base2 Halton引发停滞（2400至24000次误差不降），仅新增后端的标量随机选择改为确定性独立扰动，几何Halton覆盖及验收约束保留；原GA测试阈值未放宽。旧远端mock补当前ik_valid字段，挡板fixture按最近闭边界定位；取消过时的净空分带假设，保留恶化回滚与全域重试断言。
+
+架构检查发现远端QtCore服务放在数值领域，已把8组源/头及两个诊断源迁至SMRobotApps/RobotProgramServices，独立NativeRobotProgramServices静态目标导出于既有Common工作台包；通信桥6源与CMake迁SMRobotApps/RoboguideCapture。未放宽架构检查，实际再次通过。IPC新增分发复用原服务/锁/会话，show/hide均走View通知；原生会话标识沿用传输会话，避免新旧握手冲突。原生Qt控件objectName和工作台ID隔离，新图标绑定已有资源。
+
+通信桥TCP/UDP/CSV/时钟自测通过；本轮真实工作站发现为空，不能声称在线动态采集实测。继续完整Release重建、旧/新领域及GUI回归、实际程序模式/显隐/工作台交接与Debug验证。源码未提交，用户输入与原运行目录保留。
+
+
+### 整合后实际ROBOGUIDE联调进展（仍在验收）
+
+原用户站未改，复制到C:/b/rg1130_integration（Classic有95字节路径上限），仅启动虚拟控制器并只读采集，没有运行机器人程序。真实发现8.3进程名FRVIRT~1.EXE导致远端漏站，现读取并展开进程完整路径，自动发现已实测成功。默认SDK同步通道依赖远端未随源码提供的QuickPlacement配置，本机未安装；GUI新增并默认选择原有原生controller-rpc读取，保留SDK/R891可选通道，未伪造SDK依赖。实际连续185帧关节/TCP/FAST_CLOCK读取及CSV/PDF导出成功；静止采样也算有效，motion_observed单独报告。新采集只匹配会话开始后更新的PGTrace，防备份载入后计数重复误关联历史任务，并加UTC起点；自测覆盖旧日志隔离。编译负载下后续3秒仅8帧，数据均有限且时间递增，但临时最小20帧检查未通过，最终需空闲时重跑，不能冒称固定125Hz。
+
+应用服务依赖已显式补SprayTrajectoryCore，数值域Qt依赖移除后原规划库已完整编译。当前Release全目标重建在编译原生测试和GUI；Debug此前仅因同时配置锁失败，须在Release完成后顺序执行。新增可选RWS_PROFILE_COMMUNICATION_LIVE GUI实测模式，在独立主程序内选择当前站、读5秒并停止、核对CSV/PDF可导出并复制真实帧记录。状态与待做见外层output/remote_feature_integration_20261130/resume_state.json。未完成最终验收，不宣称全部通过。
+
+
+## 远端独有功能及GUI整合：完成验收
+
+固定远端659d65e，126项生产/支撑条目与129项数值源映射已更新，7项远端未构建历史UI/脚手架明确排除。NativePlanning与本地原规划并存，Qt服务归RobotProgramServices，通信归RoboguideCapture，架构检查通过。原5项固定轮廓/MoveL/GA关键源码SHA不变。
+
+最终Release全目标与Debug主程序/专项构建成功。Release领域68项+GUI53项=121项通过（分两批），Debug代表性9项通过。实际主程序三插值准备、完整播放/暂停/重启、显隐不影响播放与末端轨迹、非零USER重复交接、删除失效和新旧IPC会话通过。显隐缺陷修复归RobotViewport文档到视图同步；曲面诊断保持本地原默认参数。F-Aburnner原场景加载及17次工作台切换通过，场景SHA不变。
+
+Classic真实静止241帧关节/TCP/FAST_CLOCK与GUI采集/CSV/PDF通过，未运行机器人程序。原站FRW SHA不变，测试副本进程已关闭。默认controller-rpc已实测；QuickPlacement SDK专用通道仍需厂商SDK，不声称运动中125Hz或实机/实喷认证。新显式耦合模型使用原生入口。
+
+程序C:/b/rs103_tests/Release/bin/RobotQtViewerrx64.exe；原运行目录未覆盖。证据外层output/remote_feature_integration_20261130/verification_final.json、功能接入状态.md、source_manifest_final.json与最终构建/CTest/主窗口JSON。源码未提交，无新SDK发行包。

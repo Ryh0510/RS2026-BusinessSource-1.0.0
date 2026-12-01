@@ -7,7 +7,8 @@
 #include <Collision/CollisionTypes.h>
 #include <SceneCore/CameraNode.h>
 
-#include <Eigen/Core>
+#include <Eigen/Geometry>
+#include <optional>
 
 #include <memory>
 #include <string>
@@ -66,6 +67,9 @@ public:
     void onMouseMove(float dx, float dy, int button);
     void onScroll(float delta);
     void setView(ProjectSceneCameraView view, const Bounds& bounds, bool animate);
+    void setReferenceFrame(const std::optional<Eigen::Isometry3d>& worldFromReference);
+    LookAtState makeFramedLookAtState(const Bounds& bounds, ProjectSceneCameraView view,
+        double distanceScale) const;
     void animateTo(const LookAtState& state, double duration);
     void focusLocalBounds(const Bounds& bounds, const Eigen::Vector3d& viewDirection);
     void updateAnimation(double timeSeconds);
@@ -109,10 +113,14 @@ public:
 
 private:
     struct RenderState;
+    class ReferenceCamera;
 
     void applyLookAt(const LookAtState& state);
 
     cameracore::CameraControllerPtr m_controller;
+    std::shared_ptr<ReferenceCamera> m_referenceCamera;
+    std::optional<Eigen::Isometry3d> m_worldFromReference;
+    LookAtState m_savedSceneLookAt;
     std::shared_ptr<scenecore::CameraNode> m_mainCameraNode;
     std::unordered_map<std::string, std::unique_ptr<RenderState>> m_renderStates;
     LookAtState m_lookAt;

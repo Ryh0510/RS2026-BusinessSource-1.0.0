@@ -53,6 +53,7 @@ target_link_libraries(${TARGET_NAME}
     PUBLIC
         SMRobotSpray::SprayFreeformTrajPlan
         SMRobotSpray::SprayTrajectoryCore
+        SMRobotSpray::SprayThicknessPrediction
         SMRobotWorkbenchFreeformTrajPlan::FreeformTrajPlanRender
         SMRobotWorkbenchCommon::RobotQtModulesShared
         Qt5::Widgets

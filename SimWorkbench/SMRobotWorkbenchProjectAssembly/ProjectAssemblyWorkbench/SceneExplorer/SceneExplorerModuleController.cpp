@@ -12,6 +12,7 @@
 #include "SceneExplorerTaskWidget.h"
 #include "SceneExplorerWidget.h"
 #include "SceneEntityWorkflowController.h"
+#include "UserCoordinateFrame.h"
 #include "ToolTransformEditorWidget.h"
 
 #include <SimulationProject/ProjectDocumentService.h>
@@ -19,6 +20,8 @@
 
 #include <QAction>
 #include <QByteArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -349,13 +352,22 @@ namespace robot_qt_viewer
 
     void SceneExplorerModuleController::refreshViewModel()
     {
+        auto document=m_context.document();
+        simulation_project::TransformDesc user;
+        if(auto* viewport=m_context.motionPlanningViewport(); viewport && viewport->userCoordinateFrame(user)) {
+            simulation_project::ProjectExtensionDesc ext;ext.key="rws.user_frame";ext.version=1;
+            ext.serializedPayload=QJsonDocument(QJsonObject{{"x",user.x},{"y",user.y},{"z",user.z},
+                {"roll",user.roll},{"pitch",user.pitch},{"yaw",user.yaw}}).toJson(QJsonDocument::Compact).toStdString();
+            auto it=std::find_if(document.extensions.begin(),document.extensions.end(),[](const auto& e){return e.key=="rws.user_frame";});
+            if(it==document.extensions.end())document.extensions.push_back(ext);else *it=ext;
+        }
         SceneExplorerViewModel viewModel = buildSceneExplorerViewModel(
-            m_context.document(),
+            document,
             m_robots,
             m_objects,
             m_widget.currentNode(),
             SceneExplorerViewOptions{
-                m_interactionMode,
+                sceneExplorerInteractionModeForWorkbench(m_workbenchDescriptor, m_interactionMode),
                 sceneExplorerTreeProjectionForWorkbench(m_workbenchDescriptor)
             });
         if(m_objectFrameEditSnapshotIsNew && m_hasPendingTransformPreview) {
@@ -460,6 +472,7 @@ namespace robot_qt_viewer
     {
         switch(event.kind) {
         case RobotQtViewerEventKind::ProjectDocumentChanged:
+        case RobotQtViewerEventKind::ProjectViewChanged:
         case RobotQtViewerEventKind::ViewportReloaded:
         case RobotQtViewerEventKind::RobotRuntimeChanged:
         case RobotQtViewerEventKind::AttachmentChanged:
@@ -704,7 +717,8 @@ namespace robot_qt_viewer
 
     bool SceneExplorerModuleController::nodeSelectableForCurrentMode(const SceneExplorerNodeRef& node) const
     {
-        return sceneExplorerNodeSelectableForMode(node.kind, m_interactionMode);
+        return sceneExplorerNodeSelectableForMode(node.kind,
+            sceneExplorerInteractionModeForWorkbench(m_workbenchDescriptor, m_interactionMode));
     }
 
     void SceneExplorerModuleController::handleNodeActivated(const SceneExplorerNodeRef& node, int column)
@@ -746,6 +760,11 @@ namespace robot_qt_viewer
             preview.previewSceneObjectTransform = true;
             preview.sceneObjectId = target.id;
             preview.sceneObjectTransform = transform;
+            if(target.kind == SceneExplorerNodeKind::Object) {
+                const simulation_project::ProjectDocumentService service(m_context.document());
+                if(const auto* object=service.findSceneObject(target.id.toStdString()))
+                    preview.sceneObjectTransform=sceneObjectWorldTransform(m_context.document(),*object,transform);
+            }
         } else {
             return;
         }
@@ -769,7 +788,11 @@ namespace robot_qt_viewer
         if(target.kind == SceneExplorerNodeKind::Robot) {
             result = m_sceneEntityWorkflow->setRobotBaseTransform(target.id, transform);
         } else if(target.kind == SceneExplorerNodeKind::Object) {
-            result = m_sceneEntityWorkflow->setSceneObjectTransform(target.id, transform);
+            const simulation_project::ProjectDocumentService service(m_context.document());
+            const auto* object=service.findSceneObject(target.id.toStdString());
+            if(!object) return;
+            result = m_sceneEntityWorkflow->setSceneObjectTransform(target.id,
+                sceneObjectWorldTransform(m_context.document(),*object,transform));
         } else if(target.kind == SceneExplorerNodeKind::PointCloud) {
             result = m_sceneEntityWorkflow->setPointCloudTransform(target.id, transform);
         } else if(target.kind == SceneExplorerNodeKind::ObjectFrame) {

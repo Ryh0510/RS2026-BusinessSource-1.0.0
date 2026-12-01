@@ -5,6 +5,7 @@ message(STATUS "!!!!!!Package ${PACKAGE_NAME} configuration is set here!!!!!!")
 set(${PACKAGE_NAME}_PublicComponents
     WorkbenchCommon
     RobotQtModulesShared
+    NativeRobotProgramServices
     RobotQtModulesCoreWidgets
     CollisionRuntimeResultsView
 )

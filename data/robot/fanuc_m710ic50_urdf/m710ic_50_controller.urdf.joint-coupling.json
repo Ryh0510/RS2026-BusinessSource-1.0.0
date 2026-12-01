@@ -1,0 +1,138 @@
+{
+  "schema": 1,
+  "model_name": "m710ic_50_controller",
+  "units": "radians",
+  "coordinate_convention": "fanuc_m710ic50_controller_v1",
+  "expected_joints": [
+    {
+      "name": "J1",
+      "parent": "base_link",
+      "child": "J1_link",
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "origin_xyz_m": [
+        0.0,
+        0.0,
+        0.565
+      ],
+      "origin_rpy_rad": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "J2",
+      "parent": "J1_link",
+      "child": "J2_link",
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "origin_xyz_m": [
+        0.15,
+        0.0,
+        0.0
+      ],
+      "origin_rpy_rad": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "J3",
+      "parent": "J2_link",
+      "child": "J3_link",
+      "axis": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "origin_xyz_m": [
+        0.0,
+        0.0,
+        0.87
+      ],
+      "origin_rpy_rad": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "J4",
+      "parent": "J3_link",
+      "child": "J4_link",
+      "axis": [
+        -1.0,
+        0.0,
+        0.0
+      ],
+      "origin_xyz_m": [
+        0.0,
+        0.0,
+        0.17
+      ],
+      "origin_rpy_rad": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "J5",
+      "parent": "J4_link",
+      "child": "J5_link",
+      "axis": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "origin_xyz_m": [
+        1.016,
+        0.0,
+        0.0
+      ],
+      "origin_rpy_rad": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "J6",
+      "parent": "J5_link",
+      "child": "J6_link",
+      "axis": [
+        -1.0,
+        0.0,
+        0.0
+      ],
+      "origin_xyz_m": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "origin_rpy_rad": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "chain_joints": [
+    {
+      "joint": "J3",
+      "controller_terms": {
+        "J2": 1,
+        "J3": 1
+      },
+      "offset_rad": 0
+    }
+  ]
+}
